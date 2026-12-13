@@ -16,6 +16,20 @@ pub const GDRIVE_SCOPE_FILE: &str =
 pub const GDRIVE_SCOPE_FULL: &str =
     "openid email profile https://www.googleapis.com/auth/drive";
 const GDRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+const COMFY_CATEGORY_DIRS: &[&str] = &[
+    "checkpoints",
+    "diffusion_models",
+    "unet",
+    "text_encoders",
+    "clip",
+    "vae",
+    "loras",
+    "clip_vision",
+    "controlnet",
+    "upscale_models",
+    "embeddings",
+    "style_models",
+];
 
 pub fn oauth_scopes_for_mode(scope_mode: &str) -> &'static str {
     if scope_mode == "drive_full" {
@@ -206,6 +220,28 @@ pub fn infer_comfy_kind(folder_name: &str) -> ModelKind {
     }
 }
 
+pub fn is_comfy_category_dir(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    COMFY_CATEGORY_DIRS.contains(&lower.as_str())
+}
+
+fn is_standard_comfy_models_entries(entries: &[DriveFileEntry]) -> bool {
+    entries
+        .iter()
+        .any(|e| e.is_folder && is_comfy_category_dir(&e.name))
+}
+
+pub fn infer_comfy_kind_from_filenames(file_names: &[String]) -> ModelKind {
+    if file_names
+        .iter()
+        .any(|n| infer_comfy_kind(n) == ModelKind::Video)
+    {
+        ModelKind::Video
+    } else {
+        ModelKind::Image
+    }
+}
+
 pub fn select_primary_gguf_and_mmproj(file_names: &[String]) -> (Option<String>, Option<String>) {
     let mut mmproj: Option<String> = None;
     let mut ggufs: Vec<&String> = Vec::new();
@@ -247,7 +283,9 @@ async fn find_child_folder_id(
     url.query_pairs_mut()
         .append_pair("q", &q)
         .append_pair("fields", "files(id,name)")
-        .append_pair("pageSize", "1");
+        .append_pair("pageSize", "1")
+        .append_pair("supportsAllDrives", "true")
+        .append_pair("includeItemsFromAllDrives", "true");
 
     let resp = client.get(url).bearer_auth(access_token).send().await?;
     let status = resp.status().as_u16();
@@ -262,6 +300,24 @@ async fn find_child_folder_id(
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
     Ok(id)
+}
+
+async fn find_folder_by_path(
+    client: &Client,
+    access_token: &str,
+    path: &str,
+) -> Result<Option<String>, GdriveError> {
+    let normalized = normalize_root_folder(path);
+    let mut current_id = "root".to_string();
+    for segment in normalized.split('/').filter(|s| !s.is_empty()) {
+        let Some(next_id) =
+            find_child_folder_id(client, access_token, &current_id, segment).await?
+        else {
+            return Ok(None);
+        };
+        current_id = next_id;
+    }
+    Ok(Some(current_id))
 }
 
 async fn list_child_entries(
@@ -281,7 +337,9 @@ async fn list_child_entries(
             pairs
                 .append_pair("q", &q)
                 .append_pair("fields", "nextPageToken,files(id,name,size,mimeType)")
-                .append_pair("pageSize", "200");
+                .append_pair("pageSize", "200")
+                .append_pair("supportsAllDrives", "true")
+                .append_pair("includeItemsFromAllDrives", "true");
             if let Some(ref tok) = page_token {
                 pairs.append_pair("pageToken", tok);
             }
@@ -340,31 +398,31 @@ async fn inspect_model_folder_summary(
     access_token: &str,
     folder_id: &str,
 ) -> Result<(usize, u64, Vec<String>), GdriveError> {
-    let entries = list_child_entries(client, access_token, folder_id).await?;
     let mut file_count = 0_usize;
     let mut total_bytes = 0_u64;
     let mut file_names = Vec::new();
-    let mut sub_folders = Vec::new();
+    let mut queue: Vec<(String, u8)> = vec![(folder_id.to_string(), 0)];
+    let mut visited = 0_usize;
 
-    for e in entries {
-        if e.is_folder {
-            sub_folders.push(e.id);
-        } else {
-            file_count += 1;
-            total_bytes = total_bytes.saturating_add(e.size);
-            file_names.push(e.name);
+    while let Some((cur_id, depth)) = queue.pop() {
+        if visited >= 40 {
+            break;
         }
-    }
-
-    // One level deep for structured ComfyUI model folders (e.g. checkpoints/, vae/, diffusion_models/)
-    for sub_id in sub_folders.into_iter().take(12) {
-        if let Ok(sub_entries) = list_child_entries(client, access_token, &sub_id).await {
-            for se in sub_entries {
-                if !se.is_folder {
-                    file_count += 1;
-                    total_bytes = total_bytes.saturating_add(se.size);
-                    file_names.push(se.name);
+        visited += 1;
+        let entries = match list_child_entries(client, access_token, &cur_id).await {
+            Ok(list) => list,
+            Err(e) if depth == 0 => return Err(e),
+            Err(_) => continue,
+        };
+        for e in entries {
+            if e.is_folder {
+                if depth < 2 {
+                    queue.push((e.id, depth + 1));
                 }
+            } else {
+                file_count += 1;
+                total_bytes = total_bytes.saturating_add(e.size);
+                file_names.push(e.name);
             }
         }
     }
@@ -399,14 +457,17 @@ pub async fn fetch_drive_stats(
     let mut total_bytes: u64 = 0;
     let mut outputs_folder_id: Option<String> = None;
 
-    if let Ok(Some(root_id)) = find_child_folder_id(client, access_token, "root", &root_folder).await
-    {
-        outputs_folder_id = find_child_folder_id(client, access_token, &root_id, "comfy_outputs")
-            .await
-            .ok()
-            .flatten();
+    if let Ok(Some(root_id)) = find_folder_by_path(client, access_token, &root_folder).await {
+        outputs_folder_id =
+            match find_child_folder_id(client, access_token, &root_id, "comfy_outputs").await {
+                Ok(Some(id)) => Some(id),
+                _ => find_child_folder_id(client, access_token, &root_id, "output")
+                    .await
+                    .ok()
+                    .flatten(),
+            };
 
-        for category in ["models", "comfy_models"] {
+        for category in ["models", "llm_models", "comfy_models"] {
             let Ok(Some(cat_id)) =
                 find_child_folder_id(client, access_token, &root_id, category).await
             else {
@@ -415,24 +476,51 @@ pub async fn fetch_drive_stats(
             let Ok(entries) = list_child_entries(client, access_token, &cat_id).await else {
                 continue;
             };
+            let is_native_comfy = category == "models" && is_standard_comfy_models_entries(&entries);
             let model_dirs: Vec<String> = entries
-                .into_iter()
+                .iter()
                 .filter(|e| e.is_folder)
-                .map(|e| e.id)
+                .map(|e| e.id.clone())
                 .collect();
-            cached_count += model_dirs.len() as u32;
-            let sizes: Vec<u64> = stream::iter(model_dirs)
+            let loose_gguf_bytes: u64 = if category == "models" && !is_native_comfy {
+                entries
+                    .iter()
+                    .filter(|e| !e.is_folder && e.name.to_lowercase().ends_with(".gguf"))
+                    .map(|e| e.size)
+                    .sum()
+            } else {
+                0
+            };
+
+            let sizes: Vec<(usize, u64)> = stream::iter(model_dirs)
                 .map(|dir_id| async move {
                     inspect_model_folder_summary(client, access_token, &dir_id)
                         .await
-                        .map(|(_, bytes, _)| bytes)
-                        .unwrap_or(0)
+                        .map(|(cnt, bytes, _)| (cnt, bytes))
+                        .unwrap_or((0, 0))
                 })
                 .buffer_unordered(4)
                 .collect()
                 .await;
-            for sz in sizes {
-                total_bytes = total_bytes.saturating_add(sz);
+
+            if is_native_comfy {
+                let mut total_files = 0_usize;
+                for (cnt, sz) in sizes {
+                    total_files += cnt;
+                    total_bytes = total_bytes.saturating_add(sz);
+                }
+                if total_files > 0 {
+                    cached_count += 1;
+                }
+            } else {
+                cached_count += sizes.len() as u32;
+                for (_, sz) in sizes {
+                    total_bytes = total_bytes.saturating_add(sz);
+                }
+                if loose_gguf_bytes > 0 {
+                    cached_count += 1;
+                    total_bytes = total_bytes.saturating_add(loose_gguf_bytes);
+                }
             }
         }
     }
@@ -450,63 +538,141 @@ pub async fn fetch_drive_stats(
     })
 }
 
-/// Scans `<root_folder>/models/` and `<root_folder>/comfy_models/` on Google Drive
-/// so users can directly discover and import model weights stored in their Drive.
+/// Scans configured `<root_folder>` (and auto-checks `ComfyUI_Data` if present at Drive root),
+/// supporting both native ComfyUI layout (`models/{checkpoints,diffusion_models,loras,vae,...}`)
+/// and ColabGPUDeck layout (`models/<llm>/`, `llm_models/<llm>/`, `comfy_models/<comfy>/`).
 pub async fn scan_drive_models(
     client: &Client,
     access_token: &str,
     root_folder_raw: &str,
 ) -> Result<Vec<GdriveDiscoveredModel>, GdriveError> {
     let root_folder = normalize_root_folder(root_folder_raw);
-    let Some(root_id) = find_child_folder_id(client, access_token, "root", &root_folder).await?
-    else {
-        return Ok(Vec::new());
-    };
-
-    let mut discovered = Vec::new();
-    for (category, is_llm) in [("models", true), ("comfy_models", false)] {
-        let Ok(Some(cat_id)) =
-            find_child_folder_id(client, access_token, &root_id, category).await
-        else {
-            continue;
-        };
-        let Ok(entries) = list_child_entries(client, access_token, &cat_id).await else {
-            continue;
-        };
-        let folders: Vec<DriveFileEntry> = entries.into_iter().filter(|e| e.is_folder).collect();
-        let root_ref = &root_folder;
-
-        let batch: Vec<GdriveDiscoveredModel> = stream::iter(folders)
-            .map(|folder| async move {
-                let (file_count, bytes, names) =
-                    inspect_model_folder_summary(client, access_token, &folder.id)
-                        .await
-                        .unwrap_or((0, 0, Vec::new()));
-                let size_gb = ((bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
-                let (kind, gguf_file, mmproj_file) = if is_llm {
-                    let (gguf, mmproj) = select_primary_gguf_and_mmproj(&names);
-                    (ModelKind::Llm, gguf, mmproj)
-                } else {
-                    (infer_comfy_kind(&folder.name), None, None)
-                };
-                GdriveDiscoveredModel {
-                    id: folder.name.clone(),
-                    name: format!("{} (云盘)", folder.name),
-                    kind,
-                    drive_path: format!("{root_ref}/{category}/{}", folder.name),
-                    size_gb,
-                    file_count,
-                    gguf_file,
-                    mmproj_file,
-                }
-            })
-            .buffer_unordered(4)
-            .collect()
-            .await;
-
-        discovered.extend(batch);
+    let mut candidate_roots = vec![root_folder.clone()];
+    if !root_folder.eq_ignore_ascii_case("ComfyUI_Data") {
+        candidate_roots.push("ComfyUI_Data".to_string());
     }
 
+    let mut discovered = Vec::new();
+    for cand_root in candidate_roots {
+        let Some(root_id) = find_folder_by_path(client, access_token, &cand_root).await? else {
+            continue;
+        };
+        let root_leaf = cand_root.rsplit('/').next().unwrap_or(&cand_root);
+
+        for (category, default_is_llm) in [
+            ("models", true),
+            ("llm_models", true),
+            ("comfy_models", false),
+        ] {
+            let Ok(Some(cat_id)) =
+                find_child_folder_id(client, access_token, &root_id, category).await
+            else {
+                continue;
+            };
+            let Ok(entries) = list_child_entries(client, access_token, &cat_id).await else {
+                continue;
+            };
+
+            // Native ComfyUI tree inside `<root>/models/` (checkpoints/, diffusion_models/, vae/, loras/, upscale_models/, ...)
+            if category == "models" && is_standard_comfy_models_entries(&entries) {
+                let cat_folders: Vec<DriveFileEntry> =
+                    entries.into_iter().filter(|e| e.is_folder).collect();
+                let summaries: Vec<(usize, u64, Vec<String>)> = stream::iter(cat_folders)
+                    .map(|folder| async move {
+                        inspect_model_folder_summary(client, access_token, &folder.id)
+                            .await
+                            .unwrap_or((0, 0, Vec::new()))
+                    })
+                    .buffer_unordered(4)
+                    .collect()
+                    .await;
+
+                let mut total_files = 0_usize;
+                let mut total_bytes = 0_u64;
+                let mut all_names = Vec::new();
+                for (cnt, bytes, names) in summaries {
+                    total_files += cnt;
+                    total_bytes = total_bytes.saturating_add(bytes);
+                    all_names.extend(names);
+                }
+
+                let size_gb = ((total_bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
+                let kind = infer_comfy_kind_from_filenames(&all_names);
+                discovered.push(GdriveDiscoveredModel {
+                    id: root_leaf.to_string(),
+                    name: format!("{root_leaf} 模型库 (云盘 ComfyUI)"),
+                    kind,
+                    drive_path: format!("{cand_root}/models"),
+                    size_gb,
+                    file_count: total_files,
+                    gguf_file: None,
+                    mmproj_file: None,
+                });
+                continue;
+            }
+
+            let folders: Vec<DriveFileEntry> =
+                entries.iter().filter(|e| e.is_folder).cloned().collect();
+            let root_ref = &cand_root;
+
+            let batch: Vec<GdriveDiscoveredModel> = stream::iter(folders)
+                .map(|folder| async move {
+                    let (file_count, bytes, names) =
+                        inspect_model_folder_summary(client, access_token, &folder.id)
+                            .await
+                            .unwrap_or((0, 0, Vec::new()));
+                    let size_gb = ((bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
+                    let (kind, gguf_file, mmproj_file) = if default_is_llm {
+                        let (gguf, mmproj) = select_primary_gguf_and_mmproj(&names);
+                        (ModelKind::Llm, gguf, mmproj)
+                    } else {
+                        (infer_comfy_kind(&folder.name), None, None)
+                    };
+                    GdriveDiscoveredModel {
+                        id: folder.name.clone(),
+                        name: format!("{} (云盘)", folder.name),
+                        kind,
+                        drive_path: format!("{root_ref}/{category}/{}", folder.name),
+                        size_gb,
+                        file_count,
+                        gguf_file,
+                        mmproj_file,
+                    }
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+
+            discovered.extend(batch);
+
+            // Also discover loose .gguf files placed directly under models/ or llm_models/
+            if default_is_llm {
+                let loose_ggufs: Vec<&DriveFileEntry> = entries
+                    .iter()
+                    .filter(|e| !e.is_folder && e.name.to_lowercase().ends_with(".gguf"))
+                    .collect();
+                if !loose_ggufs.is_empty() {
+                    let names: Vec<String> = loose_ggufs.iter().map(|e| e.name.clone()).collect();
+                    let bytes: u64 = loose_ggufs.iter().map(|e| e.size).sum();
+                    let size_gb = ((bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
+                    let (gguf_file, mmproj_file) = select_primary_gguf_and_mmproj(&names);
+                    discovered.push(GdriveDiscoveredModel {
+                        id: format!("{root_leaf}-gguf"),
+                        name: format!("{root_leaf} GGUF (云盘)"),
+                        kind: ModelKind::Llm,
+                        drive_path: format!("{cand_root}/{category}"),
+                        size_gb,
+                        file_count: loose_ggufs.len(),
+                        gguf_file,
+                        mmproj_file,
+                    });
+                }
+            }
+        }
+    }
+
+    discovered.sort_by(|a, b| a.drive_path.cmp(&b.drive_path));
+    discovered.dedup_by(|a, b| a.drive_path == b.drive_path);
     discovered.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(discovered)
 }
@@ -551,6 +717,46 @@ mod tests {
         assert_eq!(mmproj.as_deref(), Some("mmproj-model-f16.gguf"));
         assert_eq!(infer_comfy_kind("Wan2.1-I2V-14B"), ModelKind::Video);
         assert_eq!(infer_comfy_kind("Flux-Dev-FP8"), ModelKind::Image);
+    }
+
+    #[test]
+    fn recognizes_standard_comfy_category_folders_and_video_filenames() {
+        assert!(is_comfy_category_dir("checkpoints"));
+        assert!(is_comfy_category_dir("diffusion_models"));
+        assert!(is_comfy_category_dir("upscale_models"));
+        assert!(is_comfy_category_dir("VAE"));
+        assert!(!is_comfy_category_dir("Qwen3-32B-GGUF"));
+
+        let comfy_entries = vec![
+            DriveFileEntry {
+                id: "1".to_string(),
+                name: "checkpoints".to_string(),
+                size: 0,
+                is_folder: true,
+            },
+            DriveFileEntry {
+                id: "2".to_string(),
+                name: "loras".to_string(),
+                size: 0,
+                is_folder: true,
+            },
+        ];
+        assert!(is_standard_comfy_models_entries(&comfy_entries));
+
+        assert_eq!(
+            infer_comfy_kind_from_filenames(&[
+                "flux1-dev-fp8.safetensors".to_string(),
+                "ae.safetensors".to_string(),
+            ]),
+            ModelKind::Image
+        );
+        assert_eq!(
+            infer_comfy_kind_from_filenames(&[
+                "wan2.1_i2v_720p_14B_fp8.safetensors".to_string(),
+                "umt5_xxl_fp8.safetensors".to_string(),
+            ]),
+            ModelKind::Video
+        );
     }
 
     #[test]

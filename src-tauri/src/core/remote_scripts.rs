@@ -197,14 +197,23 @@ fi
   exit 1
 }}
 
-# 3. Fetch model weights (Google Drive multi-thread pull, GCS, then sharded-aware HF fallback)
+# 3. Fetch model weights (explicit gdrive:// path, Google Drive multi-thread pull, GCS, then sharded-aware HF fallback)
 NEED_UPLOAD=0
 UPLOAD_TARGET=""
 GDRIVE_PREFIX="gdrive:$GDRIVE_ROOT/models/$MODEL_ID"
+case "$HF_REPO" in
+  gdrive://*)
+    GDRIVE_PREFIX="gdrive:${{HF_REPO#gdrive://}}"
+    ;;
+esac
 GCS_PREFIX="s3://$GCS_BUCKET/$MODEL_ID"
 
 if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_PREFIX" 2>/dev/null || true)" ]; then
-  echo "[Google Drive] 命中网盘模型目录，正在多线程高速拉取到本地显卡环境..."
+  echo "[Google Drive] 命中网盘模型目录 ($GDRIVE_PREFIX)，正在多线程高速拉取到本地显卡环境..."
+  rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 --transfers 4 --multi-thread-streams 4 --multi-thread-cutoff 64M --drive-chunk-size 128M "$GDRIVE_PREFIX" "$MODEL_DIR"
+elif [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "gdrive:$GDRIVE_ROOT/llm_models/$MODEL_ID" 2>/dev/null || true)" ]; then
+  GDRIVE_PREFIX="gdrive:$GDRIVE_ROOT/llm_models/$MODEL_ID"
+  echo "[Google Drive] 命中网盘 LLM 目录 ($GDRIVE_PREFIX)，正在多线程高速拉取到本地显卡环境..."
   rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 --transfers 4 --multi-thread-streams 4 --multi-thread-cutoff 64M --drive-chunk-size 128M "$GDRIVE_PREFIX" "$MODEL_DIR"
 elif [ "$GCS_ENABLED" = "1" ] && [ -n "$GGUF_FILE" ] && s5cmd ls "$GCS_PREFIX/$GGUF_FILE" >/dev/null 2>&1; then
   echo "[GCS] 命中秒装缓存，开始内网极速拉取..."
@@ -238,6 +247,9 @@ if os.environ.get("MMPROJ_FILE"):
         print("mmproj skip:", e)
 PY
   if [ "$GDRIVE_ENABLED" = "1" ]; then
+    if rclone lsf --config "$RCLONE_CONF" --dirs-only --tpslimit 6 "gdrive:$GDRIVE_ROOT/models" 2>/dev/null | grep -qiE '^(checkpoints|diffusion_models|loras|text_encoders|vae|upscale_models|controlnet)/$'; then
+      GDRIVE_PREFIX="gdrive:$GDRIVE_ROOT/llm_models/$MODEL_ID"
+    fi
     NEED_UPLOAD=1
     UPLOAD_TARGET="gdrive"
   elif [ "$GCS_ENABLED" = "1" ]; then
@@ -430,22 +442,60 @@ if [ ! -d "$COMFY_DIR" ]; then
 fi
 
 export MODEL_DIR="$WORKDIR/comfy_models/$MODEL_ID"
-mkdir -p "$MODEL_DIR" "$COMFY_DIR/output" "$COMFY_DIR/user"
+mkdir -p "$MODEL_DIR" "$COMFY_DIR/input" "$COMFY_DIR/output" "$COMFY_DIR/user"
 
-# 2. Restore saved ComfyUI workflows from Google Drive (if enabled)
+# Resolve Google Drive layout: supports both native ComfyUI_Data/{models,input,output,user}
+# and ColabGPUDeck/{comfy_models/<id>,comfy_outputs,comfy_user}.
+GDRIVE_MODEL_PREFIX="gdrive:$GDRIVE_ROOT/comfy_models/$MODEL_ID"
+GDRIVE_COMFY_BASE="$GDRIVE_ROOT"
+NATIVE_COMFY_LAYOUT=0
+case "$HF_REPO" in
+  gdrive://*)
+    GDRIVE_REL="${{HF_REPO#gdrive://}}"
+    GDRIVE_MODEL_PREFIX="gdrive:$GDRIVE_REL"
+    case "$GDRIVE_REL" in
+      */models)
+        GDRIVE_COMFY_BASE="${{GDRIVE_REL%/models}}"
+        NATIVE_COMFY_LAYOUT=1
+        ;;
+    esac
+    ;;
+esac
+
+if [ "$GDRIVE_SYNC_OUTPUTS" = "1" ] && [ "$NATIVE_COMFY_LAYOUT" = "0" ]; then
+  ROOT_DIRS=$(rclone lsf --config "$RCLONE_CONF" --dirs-only --tpslimit 6 "gdrive:$GDRIVE_COMFY_BASE" 2>/dev/null || true)
+  if printf '%s\n' "$ROOT_DIRS" | grep -qE '^(output|user|input)/$' && ! printf '%s\n' "$ROOT_DIRS" | grep -qE '^comfy_outputs/$'; then
+    NATIVE_COMFY_LAYOUT=1
+  fi
+fi
+
+if [ "$NATIVE_COMFY_LAYOUT" = "1" ]; then
+  GDRIVE_OUT_DIR="$GDRIVE_COMFY_BASE/output"
+  GDRIVE_USER_DIR="$GDRIVE_COMFY_BASE/user"
+  GDRIVE_INPUT_DIR="$GDRIVE_COMFY_BASE/input"
+else
+  GDRIVE_OUT_DIR="$GDRIVE_ROOT/comfy_outputs"
+  GDRIVE_USER_DIR="$GDRIVE_ROOT/comfy_user"
+  GDRIVE_INPUT_DIR=""
+fi
+
+# 2. Restore saved ComfyUI workflows (and input media for native layout) from Google Drive (if enabled)
 if [ "$GDRIVE_SYNC_OUTPUTS" = "1" ]; then
-  echo "[Google Drive] 正在恢复历史 ComfyUI 工作流..."
-  rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 "gdrive:$GDRIVE_ROOT/comfy_user" "$COMFY_DIR/user" >/dev/null 2>&1 || true
+  echo "[Google Drive] 正在恢复历史 ComfyUI 工作流 (gdrive:$GDRIVE_USER_DIR)..."
+  rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 "gdrive:$GDRIVE_USER_DIR" "$COMFY_DIR/user" >/dev/null 2>&1 || true
+  if [ -n "$GDRIVE_INPUT_DIR" ]; then
+    echo "[Google Drive] 正在同步 ComfyUI 输入素材 (gdrive:$GDRIVE_INPUT_DIR)..."
+    rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 "gdrive:$GDRIVE_INPUT_DIR" "$COMFY_DIR/input" >/dev/null 2>&1 || true
+  fi
 fi
 
 # 3. Download model weights from Google Drive / GCS cache, or HF fallback
 NEED_UPLOAD=0
 UPLOAD_TARGET=""
-GDRIVE_MODEL_PREFIX="gdrive:$GDRIVE_ROOT/comfy_models/$MODEL_ID"
 GCS_MODEL_PREFIX="s3://$GCS_BUCKET/comfy_models/$MODEL_ID"
 
 if [ "$GDRIVE_CACHE" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_MODEL_PREFIX" 2>/dev/null || true)" ]; then
-  echo "[Google Drive] 命中 ComfyUI 模型目录，正在多线程高速下载到显卡环境..."
+  echo "[Google Drive] 命中 ComfyUI 模型目录 ($GDRIVE_MODEL_PREFIX)，正在多线程高速下载到显卡环境..."
   rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 --transfers 4 --multi-thread-streams 4 --multi-thread-cutoff 64M --drive-chunk-size 128M "$GDRIVE_MODEL_PREFIX" "$MODEL_DIR"
 elif [ "$GCS_ENABLED" = "1" ] && s5cmd ls "$GCS_MODEL_PREFIX/*" >/dev/null 2>&1; then
   echo "[GCS] 命中 ComfyUI 模型缓存，开始内网拉取..."
@@ -486,12 +536,24 @@ from pathlib import Path
 model_dir = Path(os.environ["MODEL_DIR"])
 comfy_models = Path("/content/ComfyUI/models")
 weight_exts = {{".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf"}}
-known_dirs = {{"checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "vae", "loras", "clip_vision", "controlnet"}}
+known_dirs = {{
+    "checkpoints",
+    "diffusion_models",
+    "unet",
+    "text_encoders",
+    "clip",
+    "vae",
+    "loras",
+    "clip_vision",
+    "controlnet",
+    "upscale_models",
+    "embeddings",
+    "style_models",
+}}
 
-def link_file(src: Path, category: str):
-    dst_dir = comfy_models / category
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    dst = dst_dir / src.name
+def link_file(src: Path, category: str, rel_sub=None):
+    dst = comfy_models / category / (rel_sub if rel_sub is not None else src.name)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.is_symlink() or dst.exists():
         try:
             dst.unlink()
@@ -506,11 +568,13 @@ linked = 0
 for p in model_dir.rglob("*"):
     if not p.is_file() or p.suffix.lower() not in weight_exts:
         continue
-    rel_parts = [part.lower() for part in p.relative_to(model_dir).parts[:-1]]
+    rel_path = p.relative_to(model_dir)
+    rel_parts = [part.lower() for part in rel_path.parts[:-1]]
     name = p.name.lower()
-    matched = next((d for d in rel_parts if d in known_dirs), None)
-    if matched:
-        link_file(p, matched)
+    matched_idx = next((i for i, d in enumerate(rel_parts) if d in known_dirs), None)
+    if matched_idx is not None:
+        sub_rel = Path(*rel_path.parts[matched_idx + 1:])
+        link_file(p, rel_parts[matched_idx], sub_rel)
     elif "vae" in name or "ae.s" in name:
         link_file(p, "vae")
     elif "lora" in name:
@@ -642,12 +706,12 @@ fi
 
 SYNC_OK=1
 if [ -d "/content/ComfyUI/output" ]; then
-  if ! rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 6 --tpslimit-burst 12 --transfers 3 \$AGE_ARG "/content/ComfyUI/output" "gdrive:$GDRIVE_ROOT/comfy_outputs" >/dev/null 2>&1; then
+  if ! rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 6 --tpslimit-burst 12 --transfers 3 \$AGE_ARG "/content/ComfyUI/output" "gdrive:$GDRIVE_OUT_DIR" >/dev/null 2>&1; then
     SYNC_OK=0
   fi
 fi
 if [ -d "/content/ComfyUI/user" ]; then
-  if ! rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 6 --tpslimit-burst 12 --update --transfers 3 "/content/ComfyUI/user" "gdrive:$GDRIVE_ROOT/comfy_user" >/dev/null 2>&1; then
+  if ! rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 6 --tpslimit-burst 12 --update --transfers 3 "/content/ComfyUI/user" "gdrive:$GDRIVE_USER_DIR" >/dev/null 2>&1; then
     SYNC_OK=0
   fi
 fi
@@ -803,7 +867,11 @@ elif [ "$GCS_ENABLED" = "1" ] && ! command -v s5cmd >/dev/null 2>&1; then
 fi
 
 if [ "$IS_LLM" = "1" ]; then
-  GDRIVE_DEST="gdrive:$GDRIVE_ROOT/models/$MODEL_ID"
+  if [ "$GDRIVE_ENABLED" = "1" ] && rclone lsf --config "$RCLONE_CONF" --dirs-only --tpslimit 6 "gdrive:$GDRIVE_ROOT/models" 2>/dev/null | grep -qiE '^(checkpoints|diffusion_models|loras|text_encoders|vae|upscale_models|controlnet)/$'; then
+    GDRIVE_DEST="gdrive:$GDRIVE_ROOT/llm_models/$MODEL_ID"
+  else
+    GDRIVE_DEST="gdrive:$GDRIVE_ROOT/models/$MODEL_ID"
+  fi
   GCS_DEST="s3://$GCS_BUCKET/$MODEL_ID"
 else
   GDRIVE_DEST="gdrive:$GDRIVE_ROOT/comfy_models/$MODEL_ID"
@@ -1006,6 +1074,44 @@ mod tests {
         assert!(script.contains("gdrive_sync_status.log"));
         assert!(FLUSH_SYNC_CMD.contains("rm -f /content/colab_deck/rclone.conf"));
         assert!(FLUSH_SYNC_CMD.contains("SYNC_FLUSH_FAILED"));
+    }
+
+    #[test]
+    fn generates_comfy_script_for_native_comfyui_data_layout() {
+        let mut model = default_builtin_models()[1].clone();
+        model.id = "ComfyUI_Data".to_string();
+        model.hf_repo = "gdrive://ComfyUI_Data/models".to_string();
+        let llm_params = LlmParamsConfig::default();
+        let gcs = GcsConfig::default();
+        let gdrive = GoogleDriveConfig {
+            root_folder: "ColabGPUDeck".to_string(),
+            scope_mode: "drive_full".to_string(),
+            enable_cache: true,
+            sync_comfy_outputs: true,
+            token_configured: true,
+            ..Default::default()
+        };
+        let script = build_comfy_bootstrap_script(&RemoteBootstrapParams {
+            model: &model,
+            llm_params: &llm_params,
+            storage_backend: "gdrive",
+            gcs: &gcs,
+            gdrive: &gdrive,
+            hf_token: None,
+            gcs_hmac: None,
+            gdrive_auth: Some(GdriveRuntimeAuth {
+                client_id: "cid-1",
+                client_secret: "",
+                access_token: "acc-1",
+                refresh_token: "ref-1",
+            }),
+        });
+        assert!(script.contains("gdrive://ComfyUI_Data/models"));
+        assert!(script.contains("GDRIVE_OUT_DIR=\"$GDRIVE_COMFY_BASE/output\""));
+        assert!(script.contains("GDRIVE_USER_DIR=\"$GDRIVE_COMFY_BASE/user\""));
+        assert!(script.contains("GDRIVE_INPUT_DIR=\"$GDRIVE_COMFY_BASE/input\""));
+        assert!(script.contains("\"upscale_models\""));
+        assert!(script.contains("gdrive:$GDRIVE_OUT_DIR"));
     }
 
     #[test]

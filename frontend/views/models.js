@@ -414,10 +414,10 @@ function openGdriveScanModal(items, ctx) {
       ? `<div class="card mt-8" style="background:#121419">
            <div style="font-weight:600">暂未在云盘目录中发现模型文件夹</div>
            <div class="card-sub mt-6">
-             请将大模型权重按目录放入 Google 云端硬盘：<br/>
-             • 大语言模型（GGUF）：<code>${esc(rootFolder)}/models/&lt;模型名&gt;/</code><br/>
-             • 图片/视频模型（ComfyUI）：<code>${esc(rootFolder)}/comfy_models/&lt;模型名&gt;/</code><br/>
-             若为手动上传到网盘的文件，请确认已在「配置」页使用「完整读写 (drive)」模式绑定网盘。
+             自动支持两种 Google 云端硬盘目录结构：<br/>
+             • 原生 ComfyUI 结构：<code>ComfyUI_Data/models/{checkpoints,diffusion_models,loras,vae,...}</code>（保留 <code>input/output/user</code> 不必移动）<br/>
+             • 默认结构：<code>${esc(rootFolder)}/models/&lt;模型名&gt;/</code>（LLM）或 <code>${esc(rootFolder)}/comfy_models/&lt;模型名&gt;/</code>（ComfyUI）<br/>
+             若为手动上传到网盘的文件，请确认已在「配置」页使用「完整读写 (drive)」模式重新授权绑定网盘。
            </div>
          </div>`
       : `<div class="col mt-8">
@@ -428,9 +428,19 @@ function openGdriveScanModal(items, ctx) {
                  <div class="row-between">
                    <div class="row flex-1" style="min-width:0">
                      ${kindBadge(it.kind)}
-                     <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.id)}</strong>
+                     <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.name || it.id)}</strong>
                    </div>
-                   <button class="btn btn-sm btn-primary" data-gd-import="${idx}">收录</button>
+                   <div class="row">
+                     ${
+                       it.kind !== "llm"
+                         ? `<select class="select" data-gd-kind="${idx}" style="padding:3px 6px;font-size:11.5px">
+                              <option value="image" ${it.kind === "image" ? "selected" : ""}>🎨 图片 (L4)</option>
+                              <option value="video" ${it.kind === "video" ? "selected" : ""}>🎬 视频 (80G+)</option>
+                            </select>`
+                         : ""
+                     }
+                     <button class="btn btn-sm btn-primary" data-gd-import="${idx}">收录</button>
+                   </div>
                  </div>
                  <div class="card-sub mt-6" style="font-family:Consolas,monospace">
                    ${esc(it.drivePath)} · ${it.sizeGb.toFixed(1)}GB · ${it.fileCount} 个文件
@@ -454,14 +464,23 @@ function openGdriveScanModal(items, ctx) {
       card.querySelector("#gd-scan-close").onclick = closeModal;
       card.querySelectorAll("[data-gd-import]").forEach((btn) => {
         btn.onclick = async () => {
-          const item = items[Number(btn.dataset.gdImport)];
-          const gpuBadge = item.kind === "image" ? "L4" : "自动显卡";
+          const idx = Number(btn.dataset.gdImport);
+          const item = items[idx];
+          const kindSel = card.querySelector(`[data-gd-kind="${idx}"]`);
+          const chosenKind = kindSel ? kindSel.value : item.kind;
+          const isNativeComfy = item.drivePath.endsWith("/models") && chosenKind !== "llm";
+          const modelId =
+            isNativeComfy && chosenKind === "video" ? `${item.id}-video` : item.id;
+          const displayName = isNativeComfy
+            ? `${item.id} (${chosenKind === "video" ? "视频大卡 · 云盘 ComfyUI" : "画图省点 · 云盘 ComfyUI"})`
+            : item.name;
+          const gpuBadge = chosenKind === "image" ? "L4" : "自动显卡";
           try {
             await invoke("add_custom_model", {
               model: {
-                id: item.id,
-                name: item.name,
-                kind: item.kind,
+                id: modelId,
+                name: displayName,
+                kind: chosenKind,
                 hfRepo: `gdrive://${item.drivePath}`,
                 estSizeGb: item.sizeGb,
                 gpuBadge,
@@ -473,7 +492,7 @@ function openGdriveScanModal(items, ctx) {
                 paramLabel: "云盘权重",
               },
             });
-            showToast(`已收录云盘模型：${item.id}`);
+            showToast(`已收录云盘模型：${displayName}`);
           } catch (e) {
             showToast(String(e), "err");
           }

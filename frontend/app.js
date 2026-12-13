@@ -23,6 +23,7 @@ export const store = {
   hfResults: [],
   hfSearching: false,
   logModuleFilter: "ALL",
+  settingsDraft: null,
 };
 
 export function esc(str) {
@@ -79,6 +80,9 @@ export function closeModal() {
 }
 
 export function switchTab(tab) {
+  if (store.activeTab === "settings" && tab !== "settings") {
+    store.settingsDraft = null;
+  }
   store.activeTab = tab;
   document.querySelectorAll(".nav-pill").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tab);
