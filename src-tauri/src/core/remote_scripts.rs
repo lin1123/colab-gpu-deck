@@ -444,8 +444,8 @@ fi
 export MODEL_DIR="$WORKDIR/comfy_models/$MODEL_ID"
 mkdir -p "$MODEL_DIR" "$COMFY_DIR/input" "$COMFY_DIR/output" "$COMFY_DIR/user"
 
-# Resolve Google Drive layout: supports both native ComfyUI_Data/{models,input,output,user}
-# and ColabGPUDeck/{comfy_models/<id>,comfy_outputs,comfy_user}.
+# Resolve Google Drive layout: supports both native ComfyUI_Data (models/input/output/user)
+# and ColabGPUDeck (comfy_models/<id>, comfy_outputs, comfy_user).
 GDRIVE_MODEL_PREFIX="gdrive:$GDRIVE_ROOT/comfy_models/$MODEL_ID"
 GDRIVE_COMFY_BASE="$GDRIVE_ROOT"
 NATIVE_COMFY_LAYOUT=0

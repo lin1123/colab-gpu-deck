@@ -547,8 +547,9 @@ pub async fn scan_drive_models(
     root_folder_raw: &str,
 ) -> Result<Vec<GdriveDiscoveredModel>, GdriveError> {
     let root_folder = normalize_root_folder(root_folder_raw);
-    let mut candidate_roots = vec![root_folder.clone()];
-    if !root_folder.eq_ignore_ascii_case("ComfyUI_Data") {
+    let add_default_comfy = !root_folder.eq_ignore_ascii_case("ComfyUI_Data");
+    let mut candidate_roots = vec![root_folder];
+    if add_default_comfy {
         candidate_roots.push("ComfyUI_Data".to_string());
     }
 
