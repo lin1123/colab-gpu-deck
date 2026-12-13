@@ -43,9 +43,9 @@ pub struct CliUsageInfo {
 
 pub struct PendingCliAuth {
     child: Child,
-    stdin: ChildStdin,
-    stdout_rx: oneshot::Receiver<String>,
-    stderr_rx: oneshot::Receiver<String>,
+    stdin: Option<ChildStdin>,
+    stdout_rx: Option<oneshot::Receiver<String>>,
+    stderr_rx: Option<oneshot::Receiver<String>>,
 }
 
 impl Drop for PendingCliAuth {
@@ -278,9 +278,9 @@ pub async fn start_interactive_auth(proxy: &ProxyConfig) -> Result<CliAuthStart,
                 auth_url,
                 pending: PendingCliAuth {
                     child,
-                    stdin,
-                    stdout_rx,
-                    stderr_rx,
+                    stdin: Some(stdin),
+                    stdout_rx: Some(stdout_rx),
+                    stderr_rx: Some(stderr_rx),
                 },
             })
         }
@@ -317,19 +317,32 @@ pub async fn complete_interactive_auth(
         return Err(ColabCliError::Command("授权码不能为空".to_string()));
     }
 
-    pending
-        .stdin
+    let mut stdin = pending.stdin.take().ok_or_else(|| {
+        ColabCliError::Command("授权会话输入流已关闭，请重新点击打开授权页".to_string())
+    })?;
+    stdin
         .write_all(format!("{code}\n").as_bytes())
         .await
-        .map_err(|e| ColabCliError::Command(format!("写入授权码失败（会话可能已过期，请重新点击开始登录）: {e}")))?;
-    let _ = pending.stdin.flush().await;
-    let _ = pending.stdin.shutdown().await;
+        .map_err(|e| {
+            ColabCliError::Command(format!(
+                "写入授权码失败（会话可能已过期，请重新点击开始登录）: {e}"
+            ))
+        })?;
+    let _ = stdin.flush().await;
+    let _ = stdin.shutdown().await;
+    drop(stdin);
 
     let status = tokio::time::timeout(Duration::from_secs(60), pending.child.wait())
         .await
         .map_err(|_| ColabCliError::Timeout(60))??;
-    let stdout_str = pending.stdout_rx.await.unwrap_or_default();
-    let stderr_str = pending.stderr_rx.await.unwrap_or_default();
+    let stdout_str = match pending.stdout_rx.take() {
+        Some(rx) => rx.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let stderr_str = match pending.stderr_rx.take() {
+        Some(rx) => rx.await.unwrap_or_default(),
+        None => String::new(),
+    };
 
     if !status.success() {
         return Err(ColabCliError::Command(format_cli_err(
