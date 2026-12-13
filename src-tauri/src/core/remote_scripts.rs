@@ -97,7 +97,7 @@ export GCS_ENDPOINT={gcs_endpoint}
 export AWS_ACCESS_KEY_ID={gcs_ak_esc}
 export AWS_SECRET_ACCESS_KEY={gcs_sk_esc}
 export S3_ENDPOINT_URL="$GCS_ENDPOINT"
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_XET_HIGH_PERFORMANCE=1
 
 export WORKDIR="/content/colab_deck"
 export MODEL_DIR="$WORKDIR/models/$MODEL_ID"
@@ -128,7 +128,7 @@ fi
 
 # 2. Ensure CUDA-enabled llama-server with all sibling .so libraries preserved via wrapper
 if [ ! -x "$WORKDIR/bin/llama-server" ]; then
-  pip -q install -U huggingface_hub hf_transfer >/dev/null 2>&1 || true
+  pip -q install -U huggingface_hub hf_xet >/dev/null 2>&1 || true
   LLAMA_URL=$(python3 - <<'PY'
 import json, urllib.request
 req = urllib.request.Request(
@@ -226,7 +226,7 @@ else
       ;;
   esac
   echo "[HF] 云盘未命中，开始从 Hugging Face 下载模型权重..."
-  pip -q install -U huggingface_hub hf_transfer >/dev/null 2>&1 || true
+  pip -q install -U huggingface_hub hf_xet >/dev/null 2>&1 || true
   python3 - <<'PY'
 from huggingface_hub import hf_hub_download, snapshot_download
 import os, re
@@ -406,7 +406,7 @@ export GCS_ENDPOINT={gcs_endpoint}
 export AWS_ACCESS_KEY_ID={gcs_ak_esc}
 export AWS_SECRET_ACCESS_KEY={gcs_sk_esc}
 export S3_ENDPOINT_URL="$GCS_ENDPOINT"
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_XET_HIGH_PERFORMANCE=1
 
 export WORKDIR="/content/colab_deck"
 export RCLONE_CONF="$WORKDIR/rclone.conf"
@@ -438,7 +438,7 @@ COMFY_DIR="/content/ComfyUI"
 if [ ! -d "$COMFY_DIR" ]; then
   git clone --depth=1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
   grep -ivE '^(torch|torchvision|torchaudio)([=<>!~ ]|$)' "$COMFY_DIR/requirements.txt" > "$WORKDIR/comfy_reqs_notorch.txt" || true
-  pip -q install -r "$WORKDIR/comfy_reqs_notorch.txt" huggingface_hub hf_transfer imageio-ffmpeg >/dev/null 2>&1 || true
+  pip -q install -r "$WORKDIR/comfy_reqs_notorch.txt" huggingface_hub hf_xet imageio-ffmpeg >/dev/null 2>&1 || true
 fi
 
 export MODEL_DIR="$WORKDIR/comfy_models/$MODEL_ID"
@@ -749,11 +749,13 @@ pub const FLUSH_SYNC_CMD: &str = r#"pkill -f "colab_deck_sync_loop" >/dev/null 2
 /// Triggers an immediate forced sync of ComfyUI outputs & workflows without deleting rclone.conf (used while online).
 pub const MANUAL_SYNC_NOW_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh ]; then /content/colab_deck/sync_outputs.sh --force && cat /tmp/gdrive_sync_status.log 2>/dev/null || echo "SYNC_NOW_OK"; else echo "NO_SYNC_SCRIPT"; fi"#;
 
-/// Generates a background script launched on a low-cost Colab CPU VM that:
+/// Generates a foreground streaming script executed via `colab exec -s <session> --timeout 0`
+/// on a low-cost Colab CPU VM so the Jupyter kernel stays continuously active (preventing Colab's
+/// 15-minute idle VM reclamation):
 /// 1) Checks free disk space & whether the model is already cached in Google Drive / GCS
-/// 2) Downloads weights from Hugging Face via `hf_transfer` (supports sharded GGUF)
-/// 3) Uploads them into Google Drive (`rclone` with live % progress) or GCS (`s5cmd`)
-/// 4) Wipes `rclone.conf` and writes `DONE` / `ALREADY_CACHED` / `FAILED:<reason>` to `/tmp/cpu_stage.status`
+/// 2) Downloads weights from Hugging Face via Xet high-performance transfer (supports sharded GGUF)
+/// 3) Uploads them into Google Drive (`rclone` 256M chunks with live % progress) or GCS (`s5cmd`)
+/// 4) Always wipes `rclone.conf` and stops the metrics heartbeat on exit
 pub fn build_cpu_stage_model_script(params: &RemoteBootstrapParams<'_>) -> String {
     let model_id = shell_escape(&params.model.id);
     let hf_repo = shell_escape(&params.model.hf_repo);
@@ -802,25 +804,6 @@ pub fn build_cpu_stage_model_script(params: &RemoteBootstrapParams<'_>) -> Strin
         r#"#!/usr/bin/env bash
 set -euo pipefail
 
-export WORKDIR="/content/colab_deck"
-mkdir -p "$WORKDIR/bin" "$WORKDIR/stage"
-rm -f /tmp/cpu_stage.status /tmp/cpu_stage.log /tmp/gcs_upload.log
-echo "RUNNING" > /tmp/cpu_stage.status
-
-cat > "$WORKDIR/run_cpu_stage.sh" <<'STAGE_INNER_EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-cleanup_on_exit() {{
-  local ec=$?
-  rm -f /content/colab_deck/rclone.conf
-  if [ "$ec" -ne 0 ]; then
-    echo "FAILED:exit=$ec" > /tmp/cpu_stage.status
-    echo "DONE" > /tmp/gcs_upload.log
-  fi
-}}
-trap cleanup_on_exit EXIT
-
 export MODEL_ID={model_id}
 export HF_REPO={hf_repo}
 export IS_LLM={is_llm}
@@ -837,13 +820,33 @@ export GCS_ENDPOINT={gcs_endpoint}
 export AWS_ACCESS_KEY_ID={gcs_ak_esc}
 export AWS_SECRET_ACCESS_KEY={gcs_sk_esc}
 export S3_ENDPOINT_URL="$GCS_ENDPOINT"
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_XET_HIGH_PERFORMANCE=1
 
 export WORKDIR="/content/colab_deck"
 export STAGE_DIR="$WORKDIR/stage/$MODEL_ID"
 export RCLONE_CONF="$WORKDIR/rclone.conf"
 mkdir -p "$WORKDIR/bin" "$STAGE_DIR"
 export PATH="$WORKDIR/bin:$PATH"
+
+METRICS_PID=""
+cleanup_on_exit() {{
+  if [ -n "$METRICS_PID" ]; then
+    kill "$METRICS_PID" >/dev/null 2>&1 || true
+  fi
+  rm -f "$RCLONE_CONF"
+}}
+trap cleanup_on_exit EXIT
+
+# Emit periodic RAM/Disk telemetry every 10s to keep the streaming channel active and UI live
+(
+  while true; do
+    MEM=$(free -m | awk '/Mem:/ {{print $3"|"$2}}')
+    DISK=$(df -BG / | awk 'NR==2 {{gsub("G",""); print $3"|"$2}}')
+    printf '@@METRICS|%s|%s\n' "${{MEM:-0|0}}" "${{DISK:-0|0}}"
+    sleep 10
+  done
+) &
+METRICS_PID=$!
 
 if [ "$GDRIVE_ENABLED" != "1" ] && [ "$GCS_ENABLED" != "1" ]; then
   echo "未配置 Google Drive 或 GCS 仓库，无法执行 CPU 搬运" >&2
@@ -881,14 +884,12 @@ fi
 # 2. Skip if already cached in cloud storage
 if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_DEST" 2>/dev/null || true)" ]; then
   echo "[CPU 搬运] 云盘中已存在 $GDRIVE_DEST，无需重复下载"
-  echo "DONE" > /tmp/gcs_upload.log
-  echo "ALREADY_CACHED" > /tmp/cpu_stage.status
+  echo "@@STAGE|ALREADY_CACHED"
   exit 0
 fi
 if [ "$GCS_ENABLED" = "1" ] && s5cmd ls "$GCS_DEST/*" >/dev/null 2>&1; then
   echo "[CPU 搬运] GCS 中已存在 $GCS_DEST，无需重复下载"
-  echo "DONE" > /tmp/gcs_upload.log
-  echo "ALREADY_CACHED" > /tmp/cpu_stage.status
+  echo "@@STAGE|ALREADY_CACHED"
   exit 0
 fi
 
@@ -898,11 +899,11 @@ if [ "${{FREE_GB:-0}}" -lt "$EST_SIZE_GB" ]; then
   echo "[CPU 搬运] 警告：CPU 临时盘可用空间约 ${{FREE_GB}}GB，小于模型预估 ${{EST_SIZE_GB}}GB"
 fi
 
-# 4. Download weights from Hugging Face via hf_transfer (handles sharded GGUF)
-echo "1/2|$MODEL_ID (CPU高速下载中)|20" > /tmp/gcs_upload.log
-pip -q install -U huggingface_hub hf_transfer >/dev/null 2>&1 || true
+# 4. Download weights from Hugging Face via Xet high-performance transfer (handles sharded GGUF)
+echo "@@PROGRESS|1/2|$MODEL_ID (CPU高速下载中)|15"
+pip -q install -U huggingface_hub hf_xet >/dev/null 2>&1 || true
 
-python3 - <<'PY'
+python3 -u - <<'PY'
 from huggingface_hub import hf_hub_download, snapshot_download
 import os, re
 
@@ -915,31 +916,31 @@ if os.environ["IS_LLM"] == "1":
     m = re.match(r"^(.*)-\d{{5}}-of-\d{{5}}\.gguf$", gguf, re.IGNORECASE)
     if m:
         prefix = m.group(1)
-        print(f"[CPU 搬运] 正在下载分片 GGUF: {{repo}} / {{prefix}}-*-of-*.gguf ...")
+        print(f"[CPU 搬运] 正在下载分片 GGUF: {{repo}} / {{prefix}}-*-of-*.gguf ...", flush=True)
         snapshot_download(repo_id=repo, allow_patterns=[f"{{prefix}}-*-of-*.gguf"], local_dir=stage_dir, token=token, max_workers=8)
     else:
-        print(f"[CPU 搬运] 正在下载 {{repo}} / {{gguf}} ...")
+        print(f"[CPU 搬运] 正在下载 {{repo}} / {{gguf}} ...", flush=True)
         hf_hub_download(repo_id=repo, filename=gguf, local_dir=stage_dir, token=token)
     if os.environ.get("MMPROJ_FILE"):
         try:
             hf_hub_download(repo_id=repo, filename=os.environ["MMPROJ_FILE"], local_dir=stage_dir, token=token)
         except Exception as e:
-            print("mmproj skip:", e)
+            print("mmproj skip:", e, flush=True)
 else:
-    print(f"[CPU 搬运] 正在下载 ComfyUI 仓库 {{repo}} ...")
+    print(f"[CPU 搬运] 正在下载 ComfyUI 仓库 {{repo}} ...", flush=True)
     snapshot_download(repo_id=repo, local_dir=stage_dir, token=token, max_workers=8)
 PY
 
-# 5. Upload staged weights to Google Drive (with real live percentage) or GCS
-echo "2/2|$MODEL_ID (CPU上传云盘中)|50" > /tmp/gcs_upload.log
+# 5. Upload staged weights to Google Drive (256M chunks, real live percentage) or GCS
+echo "@@PROGRESS|2/2|$MODEL_ID (CPU上传云盘中)|0"
 if [ "$GDRIVE_ENABLED" = "1" ]; then
   echo "[CPU 搬运] 开始通过 Google 内网上传到 $GDRIVE_DEST ..."
   set -o pipefail
-  rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$STAGE_DIR" "$GDRIVE_DEST" 2>&1 \
+  rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 4 --drive-chunk-size 256M --buffer-size 64M --stats 3s --stats-one-line -v "$STAGE_DIR" "$GDRIVE_DEST" 2>&1 \
     | while IFS= read -r line; do
         PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
         if [ -n "$PCT" ]; then
-          echo "2/2|$MODEL_ID (上传中)|$PCT" > /tmp/gcs_upload.log
+          echo "@@PROGRESS|2/2|$MODEL_ID (上传云盘中)|$PCT"
         fi
       done
 else
@@ -947,16 +948,10 @@ else
   s5cmd cp "$STAGE_DIR/*" "$GCS_DEST/"
 fi
 
-echo "2/2|$MODEL_ID (入盘完成)|100" > /tmp/gcs_upload.log
-echo "DONE" > /tmp/gcs_upload.log
+echo "@@PROGRESS|2/2|$MODEL_ID (入盘完成)|100"
 rm -rf "$STAGE_DIR"
-echo "DONE" > /tmp/cpu_stage.status
+echo "@@STAGE|DONE"
 echo "[CPU 搬运] 全部权重已安全存入云盘"
-STAGE_INNER_EOF
-
-chmod +x "$WORKDIR/run_cpu_stage.sh"
-nohup "$WORKDIR/run_cpu_stage.sh" </dev/null > /tmp/cpu_stage.log 2>&1 &
-echo "CPU_STAGE_LAUNCHED"
 "#
     )
 }
@@ -1142,11 +1137,12 @@ mod tests {
                 refresh_token: "ref-1",
             }),
         });
-        assert!(script.contains("run_cpu_stage.sh"));
+        assert!(script.contains("HF_XET_HIGH_PERFORMANCE=1"));
         assert!(script.contains("GDRIVE_ENABLED=1"));
+        assert!(script.contains("--drive-chunk-size 256M"));
         assert!(script.contains("--stats-one-line"));
-        assert!(script.contains("/tmp/cpu_stage.status"));
-        assert!(script.contains("rm -f /content/colab_deck/rclone.conf"));
+        assert!(script.contains("@@STAGE|DONE"));
+        assert!(script.contains("rm -f \"$RCLONE_CONF\""));
         assert!(CPU_TELEMETRY_AND_STATUS_CMD.contains("---CPUSTAGE---"));
     }
 }

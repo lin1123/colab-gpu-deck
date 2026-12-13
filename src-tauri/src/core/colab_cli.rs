@@ -482,6 +482,102 @@ pub async fn exec_bash(
     Ok((stdout, stderr))
 }
 
+/// Runs a long-lived bash script directly in the foreground of `colab exec -s <session> --timeout 0`,
+/// streaming stdout/stderr lines in real time to `on_line`. Because the Colab Jupyter kernel stays
+/// continuously busy for the duration of the command, Google Colab will NOT reclaim the runtime as
+/// idle after 15 minutes.
+pub async fn exec_bash_streaming<F>(
+    proxy: &ProxyConfig,
+    session_name: &str,
+    bash_script: &str,
+    mut on_line: F,
+) -> Result<(), ColabCliError>
+where
+    F: FnMut(String),
+{
+    let launcher = resolve_cli(proxy).await?;
+    let b64 = STANDARD.encode(bash_script.as_bytes());
+    let py_wrapper = format!(
+        "import base64, subprocess, sys\n\
+         _s = base64.b64decode('{b64}').decode('utf-8')\n\
+         _p = subprocess.Popen(['bash', '-s'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n\
+         assert _p.stdin is not None and _p.stdout is not None\n\
+         _p.stdin.write(_s)\n\
+         _p.stdin.close()\n\
+         for _line in _p.stdout:\n\
+         \tsys.stdout.write(_line)\n\
+         \tsys.stdout.flush()\n\
+         _rc = _p.wait()\n\
+         if _rc != 0:\n\
+         \tprint(f'__COLAB_DECK_EXIT__:{{_rc}}', flush=True)\n\
+         \tsys.exit(_rc)\n"
+    );
+
+    let mut cmd = Command::new(&launcher.program);
+    cmd.args(&launcher.prefix_args);
+    cmd.args(["exec", "-s", session_name, "--timeout", "0"]);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    apply_proxy_env(&mut cmd, proxy);
+    apply_no_window(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(py_wrapper.as_bytes()).await;
+        let _ = stdin.flush().await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ColabCliError::Command("无法打开流式标准输出".to_string()))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ColabCliError::Command("无法打开流式标准错误".to_string()))?;
+
+    let (stderr_tx, stderr_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf).await;
+        let _ = stderr_tx.send(buf);
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut exit_marker: Option<String> = None;
+    let mut tail_lines: Vec<String> = Vec::new();
+
+    while let Ok(Some(line)) = reader.next_line().await {
+        if line.contains("__COLAB_DECK_EXIT__:") {
+            exit_marker = Some(line.clone());
+        } else {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                tail_lines.push(trimmed.to_string());
+                if tail_lines.len() > 8 {
+                    tail_lines.remove(0);
+                }
+            }
+        }
+        on_line(line);
+    }
+
+    let status = child.wait().await?;
+    let stderr_str = stderr_rx.await.unwrap_or_default();
+
+    if !status.success() || exit_marker.is_some() {
+        let out_summary = tail_lines.join(" | ");
+        return Err(ColabCliError::Command(format_cli_err(
+            &out_summary,
+            &stderr_str,
+        )));
+    }
+    Ok(())
+}
+
 /// Ensures a dedicated passwordless Ed25519 keypair exists inside `config_dir` for `colab ssh --proxy-mode`.
 pub async fn ensure_ssh_keypair(config_dir: &Path) -> Result<(PathBuf, PathBuf), ColabCliError> {
     let priv_path = config_dir.join("colab_deck_ed25519");

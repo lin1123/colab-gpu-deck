@@ -53,6 +53,9 @@ keyring = { version = "3", features = ["apple-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service"] }
 
+[profile.dev.package.ring]
+debug = false
+
 [profile.release]
 panic = "abort"
 codegen-units = 1

@@ -11,15 +11,15 @@ use crate::core::hf_hub::{self, HfInspectReport, HfSearchResult};
 use crate::core::integrations;
 use crate::core::logger::AppLogger;
 use crate::core::models::{
-    AccountRecord, AppConfig, ConnectionInfo, GpuPolicyConfig, LlmParamsConfig, LogEntry,
-    ModelItem, ModelKind, OAuthClientConfig, ProxyConfig, RuntimeTelemetry, SessionPhase,
+    AccountRecord, AppConfig, ConnectionInfo, GcsUploadProgress, GpuPolicyConfig, LlmParamsConfig,
+    LogEntry, ModelItem, ModelKind, OAuthClientConfig, ProxyConfig, RuntimeTelemetry, SessionPhase,
     SpeedTestResult,
 };
 use crate::core::proxy_gateway::{self, GatewayState};
 use crate::core::remote_scripts::{
     build_comfy_bootstrap_script, build_cpu_stage_model_script, build_llm_bootstrap_script,
-    GdriveRuntimeAuth, RemoteBootstrapParams, CPU_TELEMETRY_AND_STATUS_CMD, FLUSH_SYNC_CMD,
-    MANUAL_SYNC_NOW_CMD, TELEMETRY_PROBE_CMD,
+    GdriveRuntimeAuth, RemoteBootstrapParams, FLUSH_SYNC_CMD, MANUAL_SYNC_NOW_CMD,
+    TELEMETRY_PROBE_CMD,
 };
 use crate::core::ssh_tunnel::{parse_output_sync_line, parse_telemetry_output};
 use crate::core::vault::Vault;
@@ -1447,78 +1447,116 @@ async fn run_cpu_stage_worker(
     }
     state.emit_telemetry(&app).await;
 
-    if let Err(e) = colab_cli::exec_bash(&cfg.proxy, &sess_name, &script, 60).await {
-        let detail = format!("下发 CPU 搬运脚本失败: {e}");
-        state.logger.error("云盘", &detail);
-        let _ = colab_cli::stop_session(&cfg.proxy, &sess_name).await;
-        abort_failed_session(&app, &state, "CPU 搬运启动失败（已关机）", &detail).await;
-        return;
-    }
-
     state.logger.info(
         "云盘",
-        format!("CPU 搬运任务已启动（{}），正在实时监控下载与入盘进度...", model.name),
+        format!(
+            "CPU 搬运已以前台持续流式模式启动（{}），内核全程保持活跃避免 15 分钟空闲回收...",
+            model.name
+        ),
     );
 
     let started = Instant::now();
-    let mut consecutive_errors = 0_u32;
-    let mut last_log_tail = String::new();
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let state_for_stream = Arc::clone(&state);
+    let app_for_stream = app.clone();
+    let consumer = tokio::spawn(async move {
+        let mut already_cached = false;
+        let mut last_pct: Option<u8> = None;
 
-    let (stage_ok, stage_msg) = loop {
-        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-
-        match colab_cli::exec_bash(&cfg.proxy, &sess_name, CPU_TELEMETRY_AND_STATUS_CMD, 25).await {
-            Ok((raw, _)) => {
-                consecutive_errors = 0;
-                let parsed = parse_telemetry_output(&raw);
-                let elapsed = started.elapsed().as_secs();
-                let cost = ((elapsed as f64 / 3600.0) * 0.07 * 100.0).round() / 100.0;
-                {
-                    let mut tel = state.telemetry.write().await;
-                    tel.ram_used_gb = ((parsed.ram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-                    tel.ram_total_gb =
-                        ((parsed.ram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-                    tel.disk_used_gb = parsed.disk_used_gb;
-                    tel.disk_total_gb = parsed.disk_total_gb;
-                    tel.gcs_upload = parsed.gcs_upload;
-                    tel.session_elapsed_secs = elapsed;
-                    tel.session_cost_ccu = cost;
-                }
-                state.emit_telemetry(&app).await;
-
-                if let Some((_, stage_rest)) = raw.split_once("---CPUSTAGE---") {
-                    let mut parts = stage_rest.splitn(2, "---LOG---");
-                    let status_line = parts.next().unwrap_or("").trim();
-                    let log_tail = parts.next().unwrap_or("").trim();
-                    if !log_tail.is_empty() && log_tail != last_log_tail {
-                        if let Some(latest) =
-                            log_tail.lines().last().map(str::trim).filter(|s| !s.is_empty())
-                        {
-                            state.logger.info("云盘", latest);
-                        }
-                        last_log_tail = log_tail.to_string();
-                    }
-
-                    if status_line == "DONE" {
-                        break (true, format!("{} 已通过 CPU 完整存入云盘", model.name));
-                    } else if status_line == "ALREADY_CACHED" {
-                        break (true, format!("{} 云盘中已存在缓存，无需重复搬运", model.name));
-                    } else if status_line.starts_with("FAILED") {
-                        break (false, format!("CPU 搬运失败 ({status_line}): {log_tail}"));
-                    }
-                }
+        while let Some(raw_line) = line_rx.recv().await {
+            let line = raw_line.trim();
+            if line.is_empty() || line.contains("__COLAB_DECK_EXIT__:") {
+                continue;
             }
-            Err(e) => {
-                consecutive_errors += 1;
-                state.logger.warn(
-                    "云盘",
-                    format!("CPU 搬运探针失败 ({consecutive_errors}/3): {e}"),
-                );
-                if consecutive_errors >= 3 {
-                    break (false, format!("CPU 实例连续 3 次失联，搬运中断: {e}"));
+            if let Some(rest) = line.strip_prefix("@@METRICS|") {
+                let parts: Vec<&str> = rest.split('|').collect();
+                if parts.len() >= 4 {
+                    let ram_used = parts[0].parse::<f64>().unwrap_or(0.0);
+                    let ram_total = parts[1].parse::<f64>().unwrap_or(0.0);
+                    let disk_used = parts[2].parse::<f64>().unwrap_or(0.0);
+                    let disk_total = parts[3].parse::<f64>().unwrap_or(0.0);
+                    let elapsed = started.elapsed().as_secs();
+                    let cost = ((elapsed as f64 / 3600.0) * 0.07 * 100.0).round() / 100.0;
+                    {
+                        let mut tel = state_for_stream.telemetry.write().await;
+                        tel.ram_used_gb = ((ram_used / 1024.0) * 10.0).round() / 10.0;
+                        tel.ram_total_gb = ((ram_total / 1024.0) * 10.0).round() / 10.0;
+                        tel.disk_used_gb = disk_used;
+                        tel.disk_total_gb = disk_total;
+                        tel.session_elapsed_secs = elapsed;
+                        tel.session_cost_ccu = cost;
+                    }
+                    state_for_stream.emit_telemetry(&app_for_stream).await;
                 }
+                continue;
             }
+            if let Some(rest) = line.strip_prefix("@@PROGRESS|") {
+                let parts: Vec<&str> = rest.split('|').collect();
+                if parts.len() >= 3 {
+                    let (file_index, file_total) = parts[0]
+                        .split_once('/')
+                        .map(|(a, b)| {
+                            (
+                                a.trim().parse::<u32>().unwrap_or(1),
+                                b.trim().parse::<u32>().unwrap_or(1),
+                            )
+                        })
+                        .unwrap_or((1, 1));
+                    let item_label = parts[1].to_string();
+                    let percent = parts[2].parse::<u8>().unwrap_or(0).min(100);
+                    let elapsed = started.elapsed().as_secs();
+                    let cost = ((elapsed as f64 / 3600.0) * 0.07 * 100.0).round() / 100.0;
+                    {
+                        let mut tel = state_for_stream.telemetry.write().await;
+                        tel.gcs_upload = Some(GcsUploadProgress {
+                            active: percent < 100,
+                            file_index,
+                            file_total,
+                            filename: item_label.clone(),
+                            percent,
+                        });
+                        tel.session_elapsed_secs = elapsed;
+                        tel.session_cost_ccu = cost;
+                    }
+                    state_for_stream.emit_telemetry(&app_for_stream).await;
+                    if last_pct.map(|p| percent >= p.saturating_add(10)).unwrap_or(true)
+                        && percent > 0
+                    {
+                        last_pct = Some(percent);
+                        state_for_stream
+                            .logger
+                            .info("云盘", format!("{item_label}：{percent}%"));
+                    }
+                }
+                continue;
+            }
+            if line == "@@STAGE|ALREADY_CACHED" {
+                already_cached = true;
+                continue;
+            }
+            if line.starts_with("@@STAGE|") {
+                continue;
+            }
+            state_for_stream.logger.info("云盘", line);
         }
+
+        already_cached
+    });
+
+    let exec_res = colab_cli::exec_bash_streaming(&cfg.proxy, &sess_name, &script, |line| {
+        let _ = line_tx.send(line);
+    })
+    .await;
+    drop(line_tx);
+    let already_cached = consumer.await.unwrap_or(false);
+
+    let (stage_ok, stage_msg) = match exec_res {
+        Ok(()) if already_cached => (
+            true,
+            format!("{} 云盘中已存在缓存，无需重复搬运", model.name),
+        ),
+        Ok(()) => (true, format!("{} 已通过 CPU 完整存入云盘", model.name)),
+        Err(e) => (false, format!("CPU 搬运失败: {e}")),
     };
 
     {
