@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 模型库新增 **「☁ 扫云盘」** 一键扫描并导入 Google 云端硬盘中的 LLM / 图片 / 视频权重目录（支持纯云盘 `gdrive://` 来源，无需依赖 Hugging Face）。
   - 连接显卡后自动从 Google Drive 下载并完成安装配置：LLM 自动识别单文件/分片 GGUF 与 `mmproj` 并执行 `8080/health` 校验；ComfyUI 自动安装 `imageio-ffmpeg`、生成 `extra_model_paths.yaml` 并智能符号链接归位各类权重子目录，等待 `8188` 端口就绪。
   - 图片/视频生成作品采用 15 秒本地零请求变更检测 + `--min-age 3s` 防半截文件上传自动增量回传至 `comfy_outputs/`；控制台实时展示已上传作品数与最新文件名，并提供「☁ 立即同步」与「📂 打开云盘作品」快捷入口，关机前强制刷盘并擦除远端 `rclone.conf`。
+- **两段式 CPU 省点搬运 → 切 GPU 一键部署 API**：
+  - 新增 `colab_api::assign_cpu_runtime`、`build_cpu_stage_model_script` 与 `stage_model_via_cpu` 命令：先连接低费率 Colab CPU 实例（≈0.07 点/时）下载 HF 大模型并上传至 Google Drive / GCS，实时回传磁盘与入盘进度，完成后自动关停 CPU 并刷新网盘缓存统计。
+  - 控制台新增 **「☁ CPU 省点搬运到网盘」** 与 **「⚡ CPU入盘 → 切GPU部署」** 按钮（模型库卡片同步新增 **「☁ CPU入盘」**），支持搬完自动切 GPU 部署并分发 `http://127.0.0.1:18400/v1` 本地固定 API。
 
 ### Changed & Fixed
 - **性能优化**：

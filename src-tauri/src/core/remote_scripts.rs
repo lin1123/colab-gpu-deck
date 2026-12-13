@@ -1,6 +1,6 @@
 use crate::core::gcs_store::normalize_bucket_name;
 use crate::core::gdrive_store::{build_rclone_conf_base64, normalize_root_folder};
-use crate::core::models::{GcsConfig, GoogleDriveConfig, LlmParamsConfig, ModelItem};
+use crate::core::models::{GcsConfig, GoogleDriveConfig, LlmParamsConfig, ModelItem, ModelKind};
 
 fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -554,6 +554,205 @@ pub const FLUSH_SYNC_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh 
 /// Triggers an immediate forced sync of ComfyUI outputs & workflows without deleting rclone.conf (used while online).
 pub const MANUAL_SYNC_NOW_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh ]; then /content/colab_deck/sync_outputs.sh --force && cat /tmp/gdrive_sync_status.log 2>/dev/null || echo "SYNC_NOW_OK"; else echo "NO_SYNC_SCRIPT"; fi"#;
 
+/// Polls the background CPU staging job status and latest log line.
+pub const CPU_STAGE_STATUS_CMD: &str = r#"cat /tmp/cpu_stage.status 2>/dev/null || echo 'RUNNING'; echo '---LOG---'; tail -n 3 /tmp/cpu_stage.log 2>/dev/null || true"#;
+
+/// Generates a background script launched on a low-cost Colab CPU VM that:
+/// 1) Checks free disk space & whether the model is already cached in Google Drive / GCS
+/// 2) Downloads weights from Hugging Face via `hf_transfer`
+/// 3) Uploads them into Google Drive (`rclone`) or GCS (`s5cmd`), updating `/tmp/gcs_upload.log`
+/// 4) Wipes `rclone.conf` and writes `DONE` / `ALREADY_CACHED` / `FAILED:<reason>` to `/tmp/cpu_stage.status`
+pub fn build_cpu_stage_model_script(params: &RemoteBootstrapParams<'_>) -> String {
+    let model_id = shell_escape(&params.model.id);
+    let hf_repo = shell_escape(&params.model.hf_repo);
+    let is_llm = if params.model.kind == ModelKind::Llm {
+        "1"
+    } else {
+        "0"
+    };
+    let gguf_file = shell_escape(params.model.gguf_file.as_deref().unwrap_or(""));
+    let mmproj_file = if params.llm_params.enable_vision {
+        shell_escape(params.model.mmproj_file.as_deref().unwrap_or(""))
+    } else {
+        "''".to_string()
+    };
+    let hf_token = shell_escape(params.hf_token.unwrap_or(""));
+    let est_size_gb = params.model.est_size_gb.ceil().max(1.0) as u64;
+
+    let use_gdrive = params.storage_backend == "gdrive" && params.gdrive_auth.is_some();
+    let use_gcs = !use_gdrive
+        && params.storage_backend == "gcs"
+        && params.gcs_hmac.is_some()
+        && !params.gcs.bucket.is_empty();
+
+    let gdrive_enabled = if use_gdrive { "1" } else { "0" };
+    let gdrive_root = shell_escape(&normalize_root_folder(&params.gdrive.root_folder));
+    let rclone_conf_b64 = if let Some(auth) = params.gdrive_auth.filter(|_| use_gdrive) {
+        shell_escape(&build_rclone_conf_base64(
+            auth.client_id,
+            auth.client_secret,
+            auth.access_token,
+            auth.refresh_token,
+            &params.gdrive.scope_mode,
+        ))
+    } else {
+        "''".to_string()
+    };
+
+    let gcs_enabled = if use_gcs { "1" } else { "0" };
+    let gcs_bucket = shell_escape(&normalize_bucket_name(&params.gcs.bucket));
+    let gcs_endpoint = shell_escape(&params.gcs.endpoint);
+    let (gcs_ak, gcs_sk) = params.gcs_hmac.unwrap_or(("", ""));
+    let gcs_ak_esc = shell_escape(gcs_ak);
+    let gcs_sk_esc = shell_escape(gcs_sk);
+
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+export WORKDIR="/content/colab_deck"
+mkdir -p "$WORKDIR/bin" "$WORKDIR/stage"
+rm -f /tmp/cpu_stage.status /tmp/cpu_stage.log /tmp/gcs_upload.log
+echo "RUNNING" > /tmp/cpu_stage.status
+
+cat > "$WORKDIR/run_cpu_stage.sh" <<'STAGE_INNER_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+cleanup_on_exit() {{
+  local ec=$?
+  rm -f /content/colab_deck/rclone.conf
+  if [ "$ec" -ne 0 ]; then
+    echo "FAILED:exit=$ec" > /tmp/cpu_stage.status
+    echo "DONE" > /tmp/gcs_upload.log
+  fi
+}}
+trap cleanup_on_exit EXIT
+
+export MODEL_ID={model_id}
+export HF_REPO={hf_repo}
+export IS_LLM={is_llm}
+export GGUF_FILE={gguf_file}
+export MMPROJ_FILE={mmproj_file}
+export HF_TOKEN={hf_token}
+export EST_SIZE_GB={est_size_gb}
+export GDRIVE_ENABLED={gdrive_enabled}
+export GDRIVE_ROOT={gdrive_root}
+export RCLONE_CONF_B64={rclone_conf_b64}
+export GCS_ENABLED={gcs_enabled}
+export GCS_BUCKET={gcs_bucket}
+export GCS_ENDPOINT={gcs_endpoint}
+export AWS_ACCESS_KEY_ID={gcs_ak_esc}
+export AWS_SECRET_ACCESS_KEY={gcs_sk_esc}
+export S3_ENDPOINT_URL="$GCS_ENDPOINT"
+export HF_HUB_ENABLE_HF_TRANSFER=1
+
+export WORKDIR="/content/colab_deck"
+export STAGE_DIR="$WORKDIR/stage/$MODEL_ID"
+export RCLONE_CONF="$WORKDIR/rclone.conf"
+mkdir -p "$WORKDIR/bin" "$STAGE_DIR"
+export PATH="$WORKDIR/bin:$PATH"
+
+if [ "$GDRIVE_ENABLED" != "1" ] && [ "$GCS_ENABLED" != "1" ]; then
+  echo "未配置 Google Drive 或 GCS 仓库，无法执行 CPU 搬运" >&2
+  echo "FAILED:未配置云盘仓库" > /tmp/cpu_stage.status
+  exit 1
+fi
+
+# 1. Install rclone or s5cmd
+if [ "$GDRIVE_ENABLED" = "1" ]; then
+  if ! command -v rclone >/dev/null 2>&1; then
+    curl -sSL "https://downloads.rclone.org/rclone-current-linux-amd64.zip" -o "$WORKDIR/rclone.zip"
+    unzip -qo "$WORKDIR/rclone.zip" -d "$WORKDIR/rclone_bin"
+    find "$WORKDIR/rclone_bin" -type f -name 'rclone' -exec cp {{}} "$WORKDIR/bin/rclone" \;
+    chmod +x "$WORKDIR/bin/rclone"
+  fi
+  printf '%s' "$RCLONE_CONF_B64" | base64 -d > "$RCLONE_CONF"
+  chmod 600 "$RCLONE_CONF"
+elif [ "$GCS_ENABLED" = "1" ] && ! command -v s5cmd >/dev/null 2>&1; then
+  curl -sSL "https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_2.3.0_Linux-64bit.tar.gz" \
+    | tar -xz -C "$WORKDIR/bin" s5cmd
+  chmod +x "$WORKDIR/bin/s5cmd"
+fi
+
+if [ "$IS_LLM" = "1" ]; then
+  GDRIVE_DEST="gdrive:$GDRIVE_ROOT/models/$MODEL_ID"
+  GCS_DEST="s3://$GCS_BUCKET/$MODEL_ID"
+else
+  GDRIVE_DEST="gdrive:$GDRIVE_ROOT/comfy_models/$MODEL_ID"
+  GCS_DEST="s3://$GCS_BUCKET/comfy_models/$MODEL_ID"
+fi
+
+# 2. Skip if already cached in cloud storage
+if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 4 "$GDRIVE_DEST" 2>/dev/null || true)" ]; then
+  echo "[CPU 搬运] 云盘中已存在 $GDRIVE_DEST，无需重复下载"
+  echo "DONE" > /tmp/gcs_upload.log
+  echo "ALREADY_CACHED" > /tmp/cpu_stage.status
+  exit 0
+fi
+if [ "$GCS_ENABLED" = "1" ] && s5cmd ls "$GCS_DEST/*" >/dev/null 2>&1; then
+  echo "[CPU 搬运] GCS 中已存在 $GCS_DEST，无需重复下载"
+  echo "DONE" > /tmp/gcs_upload.log
+  echo "ALREADY_CACHED" > /tmp/cpu_stage.status
+  exit 0
+fi
+
+# 3. Check free disk space on CPU VM before downloading
+FREE_GB=$(df -BG /content | awk 'NR==2 {{gsub("G",""); print $4}}')
+if [ "${{FREE_GB:-0}}" -lt "$EST_SIZE_GB" ]; then
+  echo "[CPU 搬运] 警告：CPU 临时盘可用空间约 ${{FREE_GB}}GB，小于模型预估 ${{EST_SIZE_GB}}GB，仍尝试继续或请改用更小量化"
+fi
+
+# 4. Download weights from Hugging Face via hf_transfer
+echo "1/2|$MODEL_ID (CPU高速下载中)|20" > /tmp/gcs_upload.log
+pip -q install -U huggingface_hub hf_transfer >/dev/null 2>&1 || true
+
+python3 - <<PY
+from huggingface_hub import hf_hub_download, snapshot_download
+import os
+
+token = os.environ.get("HF_TOKEN") or None
+repo = os.environ["HF_REPO"]
+stage_dir = os.environ["STAGE_DIR"]
+
+if os.environ["IS_LLM"] == "1":
+    gguf = os.environ.get("GGUF_FILE") or "model.Q8_0.gguf"
+    print(f"[CPU 搬运] 正在下载 {{repo}} / {{gguf}} ...")
+    hf_hub_download(repo_id=repo, filename=gguf, local_dir=stage_dir, token=token)
+    if os.environ.get("MMPROJ_FILE"):
+        try:
+            hf_hub_download(repo_id=repo, filename=os.environ["MMPROJ_FILE"], local_dir=stage_dir, token=token)
+        except Exception as e:
+            print("mmproj skip:", e)
+else:
+    print(f"[CPU 搬运] 正在下载 ComfyUI 仓库 {{repo}} ...")
+    snapshot_download(repo_id=repo, local_dir=stage_dir, token=token, max_workers=8)
+PY
+
+# 5. Upload staged weights to Google Drive or GCS
+echo "2/2|$MODEL_ID (CPU上传云盘中)|65" > /tmp/gcs_upload.log
+if [ "$GDRIVE_ENABLED" = "1" ]; then
+  echo "[CPU 搬运] 开始通过 Google 内网上传到 $GDRIVE_DEST ..."
+  rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 3 --drive-chunk-size 128M "$STAGE_DIR" "$GDRIVE_DEST"
+else
+  echo "[CPU 搬运] 开始上传到 $GCS_DEST ..."
+  s5cmd cp "$STAGE_DIR/*" "$GCS_DEST/"
+fi
+
+echo "2/2|$MODEL_ID (入盘完成)|100" > /tmp/gcs_upload.log
+echo "DONE" > /tmp/gcs_upload.log
+rm -rf "$STAGE_DIR"
+echo "DONE" > /tmp/cpu_stage.status
+echo "[CPU 搬运] 全部权重已安全存入云盘"
+STAGE_INNER_EOF
+
+chmod +x "$WORKDIR/run_cpu_stage.sh"
+nohup "$WORKDIR/run_cpu_stage.sh" </dev/null > /tmp/cpu_stage.log 2>&1 &
+echo "CPU_STAGE_LAUNCHED"
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,5 +862,40 @@ mod tests {
         assert!(script.contains("--min-age 3s"));
         assert!(script.contains("gdrive_sync_status.log"));
         assert!(FLUSH_SYNC_CMD.contains("rm -f /content/colab_deck/rclone.conf"));
+    }
+
+    #[test]
+    fn generates_cpu_stage_script_for_gdrive() {
+        let models = default_builtin_models();
+        let llm = &models[0];
+        let llm_params = LlmParamsConfig::default();
+        let gcs = GcsConfig::default();
+        let gdrive = GoogleDriveConfig {
+            root_folder: "ColabGPUDeck".to_string(),
+            scope_mode: "drive_full".to_string(),
+            enable_cache: true,
+            token_configured: true,
+            ..Default::default()
+        };
+        let script = build_cpu_stage_model_script(&RemoteBootstrapParams {
+            model: llm,
+            llm_params: &llm_params,
+            storage_backend: "gdrive",
+            gcs: &gcs,
+            gdrive: &gdrive,
+            hf_token: Some("hf_test"),
+            gcs_hmac: None,
+            gdrive_auth: Some(GdriveRuntimeAuth {
+                client_id: "cid-1",
+                client_secret: "",
+                access_token: "acc-1",
+                refresh_token: "ref-1",
+            }),
+        });
+        assert!(script.contains("run_cpu_stage.sh"));
+        assert!(script.contains("GDRIVE_ENABLED=1"));
+        assert!(script.contains("rclone copy --config \"$RCLONE_CONF\" --tpslimit 4"));
+        assert!(script.contains("/tmp/cpu_stage.status"));
+        assert!(script.contains("rm -f /content/colab_deck/rclone.conf"));
     }
 }

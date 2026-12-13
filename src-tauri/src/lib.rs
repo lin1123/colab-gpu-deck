@@ -16,8 +16,9 @@ use crate::core::models::{
 };
 use crate::core::proxy_gateway::{self, GatewayState};
 use crate::core::remote_scripts::{
-    build_comfy_bootstrap_script, build_llm_bootstrap_script, GdriveRuntimeAuth,
-    RemoteBootstrapParams, FLUSH_SYNC_CMD, MANUAL_SYNC_NOW_CMD, TELEMETRY_PROBE_CMD,
+    build_comfy_bootstrap_script, build_cpu_stage_model_script, build_llm_bootstrap_script,
+    GdriveRuntimeAuth, RemoteBootstrapParams, CPU_STAGE_STATUS_CMD, FLUSH_SYNC_CMD,
+    MANUAL_SYNC_NOW_CMD, TELEMETRY_PROBE_CMD,
 };
 use crate::core::ssh_tunnel::{
     load_or_generate_ed25519, parse_output_sync_line, parse_telemetry_output, ActiveSshSession,
@@ -1262,6 +1263,464 @@ async fn start_session(
     Ok("已启动自动抢卡与部署流水线".to_string())
 }
 
+#[tauri::command]
+async fn stage_model_via_cpu(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    model_id: Option<String>,
+    auto_switch_to_gpu: Option<bool>,
+) -> Result<String, String> {
+    {
+        let sess = state.session.lock().await;
+        if sess.is_some() {
+            return Err("当前已有任务运行或正在搬运/抢卡中，请先停止后再操作".to_string());
+        }
+    }
+
+    let cfg = {
+        let mut guard = state.config.write().await;
+        if let Some(mid) = model_id.filter(|s| !s.trim().is_empty()) {
+            if let Some(found) = guard.models.iter().find(|m| m.id == mid) {
+                guard.selected_mode = found.kind;
+                guard.selected_model_id = found.id.clone();
+                state.gateway.set_model_id(guard.selected_model_id.clone());
+                let _ = state.vault.save_config(&guard);
+            }
+        }
+        guard.clone()
+    };
+    state.emit_config(&app).await;
+
+    let active_acc = cfg
+        .accounts
+        .iter()
+        .find(|a| a.is_active)
+        .cloned()
+        .ok_or_else(|| "请先在「账号」页添加并启用一个 Google 账号".to_string())?;
+    let selected_model = cfg
+        .models
+        .iter()
+        .find(|m| m.id == cfg.selected_model_id)
+        .cloned()
+        .ok_or_else(|| "请先选择一个有效模型".to_string())?;
+
+    if selected_model.hf_repo.trim().is_empty() || selected_model.hf_repo.starts_with("gdrive://")
+    {
+        return Err(
+            "该模型权重已在 Google 云端硬盘中，无需 CPU 搬运，直接点击「一键抢卡启动」切显卡部署即可"
+                .to_string(),
+        );
+    }
+
+    if cfg.storage_backend == "gdrive" {
+        if !cfg.gdrive.token_configured {
+            return Err(
+                "尚未绑定 Google 云端硬盘，请先在「配置 → 云端持久化仓库」完成网盘授权".to_string(),
+            );
+        }
+    } else if !cfg.gcs.hmac_configured || cfg.gcs.bucket.trim().is_empty() {
+        return Err("尚未配置 GCS 仓库，请先在「配置 → 云端持久化仓库」完成配置".to_string());
+    }
+
+    let refresh_token = state
+        .vault
+        .get_account_refresh_token(&active_acc.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "当前账号缺少 OAuth Refresh Token，请重新登录".to_string())?;
+
+    let client = state.http_client(&cfg.proxy).await?;
+    let access_token = colab_api::refresh_access_token(
+        &client,
+        &cfg.oauth.client_id,
+        &cfg.oauth.client_secret,
+        &refresh_token,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let auto_gpu = auto_switch_to_gpu.unwrap_or(false);
+    let state_arc = Arc::clone(&state);
+    let app_clone = app.clone();
+    let account_id = active_acc.id.clone();
+    let token_for_worker = access_token.clone();
+
+    let worker = tokio::spawn(async move {
+        run_cpu_stage_worker(
+            app_clone,
+            state_arc,
+            account_id,
+            token_for_worker,
+            selected_model,
+            auto_gpu,
+        )
+        .await;
+    });
+
+    {
+        let mut sess = state.session.lock().await;
+        *sess = Some(ActiveSessionHandle {
+            account_id: active_acc.id,
+            access_token,
+            token_refreshed_at: Instant::now(),
+            runtime: None,
+            ssh: None,
+            worker_task: Some(worker),
+            started_at: Instant::now(),
+            burn_rate_per_hour: 0.07,
+        });
+    }
+
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.phase = SessionPhase::DeployingModel;
+        tel.gpu_name = "Colab CPU (低费率搬运)".to_string();
+        tel.burn_rate_per_hour = 0.07;
+        tel.status_title = "申请低费率 CPU 实例中...".to_string();
+        tel.status_subtitle = if auto_gpu {
+            "CPU 下载入网盘后将自动释放并切 GPU 一键部署 API".to_string()
+        } else {
+            "使用低费率 CPU 下载权重至网盘，完成后自动关机".to_string()
+        };
+    }
+    state.emit_telemetry(&app).await;
+    Ok(if auto_gpu {
+        "已启动两段式流水线：CPU 搬运入盘 → 自动切 GPU 部署".to_string()
+    } else {
+        "已启动 CPU 省点搬运任务（下载并上传至云盘）".to_string()
+    })
+}
+
+async fn run_cpu_stage_worker(
+    app: AppHandle,
+    state: Arc<AppState>,
+    account_id: String,
+    mut access_token: String,
+    model: ModelItem,
+    auto_switch_to_gpu: bool,
+) {
+    const MAX_CPU_ATTEMPTS: u32 = 3;
+    const TOKEN_REFRESH_INTERVAL_SECS: u64 = 45 * 60;
+
+    let cfg = state.config.read().await.clone();
+    let client = match state.http_client(&cfg.proxy).await {
+        Ok(c) => c,
+        Err(e) => {
+            abort_failed_session(&app, &state, "CPU 搬运失败", &format!("HTTP 初始化失败: {e}"))
+                .await;
+            return;
+        }
+    };
+
+    let keypair = {
+        let existing = state.vault.get_ssh_private_key().ok().flatten();
+        match load_or_generate_ed25519(existing.as_deref()) {
+            Ok(kp) => {
+                if existing.is_none() {
+                    let _ = state.vault.set_ssh_private_key(&kp.private_pem);
+                }
+                kp
+            }
+            Err(e) => {
+                abort_failed_session(&app, &state, "CPU 搬运失败", &format!("生成 SSH 密钥失败: {e}"))
+                    .await;
+                return;
+            }
+        }
+    };
+
+    let mut token_refreshed_at = Instant::now();
+    let mut cpu_established: Option<(AssignedRuntime, ActiveSshSession)> = None;
+
+    for attempt in 1..=MAX_CPU_ATTEMPTS {
+        state
+            .logger
+            .info("云盘", format!("第 {attempt}/{MAX_CPU_ATTEMPTS} 次申请低费率 Colab CPU 实例..."));
+        match colab_api::assign_cpu_runtime(&client, &access_token).await {
+            Ok(rt) => {
+                state.logger.info(
+                    "SSH",
+                    format!("已分配 CPU 实例 {}，正在建立原生 SSH 隧道...", rt.endpoint),
+                );
+                match ActiveSshSession::connect_over_colab_ws(
+                    &rt.ssh_ws_url,
+                    &access_token,
+                    &rt.proxy_token,
+                    "root",
+                    Arc::clone(&keypair.private_key),
+                )
+                .await
+                {
+                    Ok(ssh_sess) => {
+                        cpu_established = Some((rt, ssh_sess));
+                        break;
+                    }
+                    Err(e) => {
+                        state
+                            .logger
+                            .warn("SSH", format!("CPU 实例 SSH 握手失败，释放后重试: {e}"));
+                        let _ = colab_api::unassign_runtime(&client, &access_token, &rt.endpoint)
+                            .await;
+                    }
+                }
+            }
+            Err(ColabError::Backoff { status, .. }) => {
+                let msg = format!("申请 CPU 触发 Google 限流 (HTTP {status})，已停止尝试");
+                state.logger.warn("合规", &msg);
+                abort_failed_session(&app, &state, "CPU 申请受限", &msg).await;
+                return;
+            }
+            Err(ColabError::Unauthorized) => {
+                match refresh_account_token(&state, &client, &account_id).await {
+                    Ok(fresh) => {
+                        access_token = fresh;
+                        token_refreshed_at = Instant::now();
+                        sync_session_token(&state, &access_token, token_refreshed_at).await;
+                    }
+                    Err(err) => {
+                        abort_failed_session(&app, &state, "账号授权已失效", &err).await;
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                state
+                    .logger
+                    .warn("云盘", format!("申请 CPU 实例暂未成功: {e}"));
+            }
+        }
+        if attempt < MAX_CPU_ATTEMPTS {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        }
+    }
+
+    let Some((runtime, ssh_sess)) = cpu_established else {
+        abort_failed_session(
+            &app,
+            &state,
+            "未能申请到 CPU 实例",
+            "请稍后重试或直接启动 GPU 实例",
+        )
+        .await;
+        return;
+    };
+
+    let ssh_arc = Arc::new(Mutex::new(ssh_sess));
+    {
+        let mut sess = state.session.lock().await;
+        if let Some(handle) = sess.as_mut() {
+            handle.runtime = Some(runtime.clone());
+            handle.ssh = Some(Arc::clone(&ssh_arc));
+            handle.burn_rate_per_hour = 0.07;
+            handle.started_at = Instant::now();
+        }
+    }
+
+    let hf_token = state.vault.get_hf_token().ok().flatten();
+    let gcs_hmac = state.vault.get_gcs_hmac().ok().flatten();
+    let gdrive_auth = resolve_gdrive_auth(&state, &client, &cfg).await;
+    let script = {
+        let params = RemoteBootstrapParams {
+            model: &model,
+            llm_params: &cfg.llm_params,
+            storage_backend: &cfg.storage_backend,
+            gcs: &cfg.gcs,
+            gdrive: &cfg.gdrive,
+            hf_token: hf_token.as_deref(),
+            gcs_hmac: gcs_hmac
+                .as_ref()
+                .map(|(a, s)| (a.as_str(), s.as_str())),
+            gdrive_auth: gdrive_auth.as_ref().map(OwnedGdriveAuth::as_borrowed),
+        };
+        build_cpu_stage_model_script(&params)
+    };
+
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.phase = SessionPhase::DeployingModel;
+        tel.gpu_name = "Colab CPU (省点搬运中)".to_string();
+        tel.status_title = "CPU 搬运大模型至云盘中...".to_string();
+        tel.status_subtitle = format!("正在高速拉取 {} 并上传至云端硬盘", model.name);
+        tel.active_endpoint = Some(runtime.endpoint.clone());
+    }
+    state.emit_telemetry(&app).await;
+
+    let launch_res = {
+        let guard = ssh_arc.lock().await;
+        guard.exec_command(&script).await
+    };
+    if let Err(e) = launch_res {
+        state.logger.error("云盘", format!("下发 CPU 搬运脚本失败: {e}"));
+        let _ = colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
+        abort_failed_session(&app, &state, "CPU 搬运启动失败", &e.to_string()).await;
+        return;
+    }
+
+    state.logger.info(
+        "云盘",
+        format!("CPU 搬运任务已启动（{}），正在实时监控下载与入盘进度...", model.name),
+    );
+
+    let started = Instant::now();
+    let mut tick = 0_u64;
+    let mut stage_ok = false;
+    let mut stage_msg = String::new();
+    let mut last_log_tail = String::new();
+
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tick += 1;
+
+        // Update Disk/RAM/Upload progress telemetry
+        let probe_res = {
+            let guard = ssh_arc.lock().await;
+            guard.exec_command(TELEMETRY_PROBE_CMD).await
+        };
+        if let Ok((raw, _)) = probe_res {
+            let parsed = parse_telemetry_output(&raw);
+            let elapsed = started.elapsed().as_secs();
+            let cost = ((elapsed as f64 / 3600.0) * 0.07 * 100.0).round() / 100.0;
+            let mut tel = state.telemetry.write().await;
+            tel.ram_used_gb = ((parsed.ram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+            tel.ram_total_gb = ((parsed.ram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+            tel.disk_used_gb = parsed.disk_used_gb;
+            tel.disk_total_gb = parsed.disk_total_gb;
+            tel.gcs_upload = parsed.gcs_upload;
+            tel.session_elapsed_secs = elapsed;
+            tel.session_cost_ccu = cost;
+            drop(tel);
+            state.emit_telemetry(&app).await;
+        }
+
+        // Check CPU stage job status
+        let status_res = {
+            let guard = ssh_arc.lock().await;
+            guard.exec_command(CPU_STAGE_STATUS_CMD).await
+        };
+        if let Ok((out, _)) = status_res {
+            let mut parts = out.splitn(2, "---LOG---");
+            let status_line = parts.next().unwrap_or("").trim();
+            let log_tail = parts.next().unwrap_or("").trim();
+            if !log_tail.is_empty() && log_tail != last_log_tail {
+                if let Some(latest) = log_tail.lines().last().map(str::trim) {
+                    if !latest.is_empty() {
+                        state.logger.info("云盘", latest);
+                    }
+                }
+                last_log_tail = log_tail.to_string();
+            }
+
+            if status_line == "DONE" {
+                stage_ok = true;
+                stage_msg = format!("{} 已通过 CPU 完整存入云盘", model.name);
+                break;
+            } else if status_line == "ALREADY_CACHED" {
+                stage_ok = true;
+                stage_msg = format!("{} 云盘中已存在缓存，无需重复搬运", model.name);
+                break;
+            } else if status_line.starts_with("FAILED") {
+                stage_ok = false;
+                stage_msg = format!("CPU 搬运失败 ({status_line}): {log_tail}");
+                break;
+            }
+        }
+
+        if token_refreshed_at.elapsed().as_secs() >= TOKEN_REFRESH_INTERVAL_SECS {
+            if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
+                access_token = fresh;
+                token_refreshed_at = Instant::now();
+                sync_session_token(&state, &access_token, token_refreshed_at).await;
+            }
+        }
+
+        if tick.is_multiple_of(12) {
+            let _ = colab_api::send_keep_alive(&client, &access_token, &runtime.endpoint).await;
+        }
+    }
+
+    // Always tear down SSH and release the CPU VM immediately after staging finishes
+    {
+        let mut sess = state.session.lock().await;
+        if let Some(handle) = sess.as_mut() {
+            handle.ssh = None;
+            handle.runtime = None;
+        }
+    }
+    if let Ok(ssh_mutex) = Arc::try_unwrap(ssh_arc) {
+        ssh_mutex.into_inner().shutdown();
+    }
+
+    let mut unassign_res = colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
+    if matches!(unassign_res, Err(ColabError::Unauthorized)) {
+        if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
+            access_token = fresh;
+            token_refreshed_at = Instant::now();
+            sync_session_token(&state, &access_token, token_refreshed_at).await;
+            unassign_res =
+                colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
+        }
+    }
+    match unassign_res {
+        Ok(()) => state.logger.info(
+            "云盘",
+            format!("CPU 搬运实例 {} 已自动关机释放", runtime.endpoint),
+        ),
+        Err(e) => state.logger.error(
+            "云盘",
+            format!("释放 CPU 实例 {} 失败，请在 Colab 网页核验: {e}", runtime.endpoint),
+        ),
+    }
+
+    // Refresh Drive stats so the newly staged model immediately shows up in Settings
+    if stage_ok && cfg.storage_backend == "gdrive" && cfg.gdrive.token_configured {
+        if let Some(gd_auth) = resolve_gdrive_auth(&state, &client, &cfg).await {
+            if let Ok(stats) = gdrive_store::fetch_drive_stats(
+                &client,
+                &gd_auth.access_token,
+                &cfg.gdrive.root_folder,
+                &cfg.gdrive.scope_mode,
+            )
+            .await
+            {
+                let _ = apply_gdrive_stats_to_config(&app, &state, stats).await;
+            }
+        }
+    }
+
+    if !stage_ok {
+        state.logger.error("云盘", &stage_msg);
+        abort_failed_session(&app, &state, "CPU 搬运失败（CPU 已关机）", &stage_msg).await;
+        return;
+    }
+
+    state.logger.info("云盘", &stage_msg);
+    if !auto_switch_to_gpu {
+        abort_failed_session(
+            &app,
+            &state,
+            "模型已存入云盘（CPU 已自动关机）",
+            "随时可点击「一键抢卡启动」切换显卡直接部署并分发 API",
+        )
+        .await;
+        return;
+    }
+
+    // Seamlessly transition to GPU provisioning & deployment!
+    state.logger.info(
+        "抢卡",
+        "CPU 搬运完成并已释放，正在无缝切换至 GPU 显卡实例部署模型与本地 API...",
+    );
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.phase = SessionPhase::PollingGpu;
+        tel.gpu_name = "正在切换 GPU 显卡...".to_string();
+        tel.status_title = "CPU 入盘完成，正在申请 GPU...".to_string();
+        tel.status_subtitle = format!("抢到显卡后将直接从云盘高速加载 {}", model.name);
+        tel.gcs_upload = None;
+    }
+    state.emit_telemetry(&app).await;
+    run_provision_and_monitor_loop(app, state, account_id, access_token, model).await;
+}
+
 async fn run_provision_and_monitor_loop(
     app: AppHandle,
     state: Arc<AppState>,
@@ -2140,6 +2599,7 @@ pub fn run() {
             stop_account_machines,
             delete_account,
             start_session,
+            stage_model_via_cpu,
             hot_restart_session,
             stop_session,
             run_speed_test,

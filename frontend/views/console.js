@@ -187,9 +187,17 @@ export function renderConsoleView(root, ctx) {
           isOnline || isBusy
             ? `<button class="btn btn-danger-lg flex-1" id="c-stop">⏻ 一键关机（停止扣点）</button>
                <button class="btn" id="c-hot-restart" ${isOnline ? "" : "disabled"} style="padding:10px 14px">↻ 热重启</button>`
-            : `<button class="btn btn-start-lg flex-1" id="c-start">▶ 一键抢卡启动</button>`
+            : `<button class="btn btn-start-lg flex-1" id="c-start">▶ 一键抢卡启动（GPU 部署 API）</button>`
         }
       </div>
+      ${
+        !isOnline && !isBusy
+          ? `<div class="row mt-6">
+               <button class="btn flex-1" id="c-cpu-stage" title="先连低费率 CPU 下载权重并上传至网盘，完成后自动关停 CPU">☁ CPU 省点搬运到网盘</button>
+               <button class="btn btn-primary flex-1" id="c-cpu-to-gpu" title="CPU 搬运入网盘后自动释放 CPU，并切 GPU 一键部署分发 API">⚡ CPU入盘 → 切GPU部署</button>
+             </div>`
+          : ""
+      }
     </div>
 
     <div class="card">
@@ -381,6 +389,36 @@ export function renderConsoleView(root, ctx) {
     startBtn.onclick = async () => {
       try {
         const msg = await invoke("start_session");
+        showToast(msg);
+      } catch (e) {
+        showToast(String(e), "err");
+      }
+    };
+  }
+
+  const cpuStageBtn = root.querySelector("#c-cpu-stage");
+  if (cpuStageBtn) {
+    cpuStageBtn.onclick = async () => {
+      try {
+        const msg = await invoke("stage_model_via_cpu", {
+          modelId: null,
+          autoSwitchToGpu: false,
+        });
+        showToast(msg);
+      } catch (e) {
+        showToast(String(e), "err");
+      }
+    };
+  }
+
+  const cpuToGpuBtn = root.querySelector("#c-cpu-to-gpu");
+  if (cpuToGpuBtn) {
+    cpuToGpuBtn.onclick = async () => {
+      try {
+        const msg = await invoke("stage_model_via_cpu", {
+          modelId: null,
+          autoSwitchToGpu: true,
+        });
         showToast(msg);
       } catch (e) {
         showToast(String(e), "err");

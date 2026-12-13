@@ -162,6 +162,8 @@ pub fn default_burn_rate_for_gpu(accelerator: &str) -> f64 {
         1.54
     } else if upper.contains("T4") {
         1.17
+    } else if upper.contains("CPU") {
+        0.07
     } else {
         5.0
     }
@@ -518,10 +520,28 @@ pub async fn assign_runtime(
     let url = format!(
         "{COLAB_TUN_BASE}/assign?nbh={nbh}&variant=GPU&accelerator={accelerator}&shape=hm"
     );
+    assign_runtime_at_url(client, access_token, &url, accelerator).await
+}
 
+/// Assigns a low-cost standard Colab CPU runtime (no GPU accelerator) for staging large model weights.
+pub async fn assign_cpu_runtime(
+    client: &Client,
+    access_token: &str,
+) -> Result<AssignedRuntime, ColabError> {
+    let nbh = uuid::Uuid::new_v4().to_string().replace('-', "_");
+    let url = format!("{COLAB_TUN_BASE}/assign?nbh={nbh}&variant=DEFAULT");
+    assign_runtime_at_url(client, access_token, &url, "CPU").await
+}
+
+async fn assign_runtime_at_url(
+    client: &Client,
+    access_token: &str,
+    url: &str,
+    fallback_acc: &str,
+) -> Result<AssignedRuntime, ColabError> {
     // First GET obtains the XSRF token required by Colab Tunnel Frontend
     let get_resp = client
-        .get(&url)
+        .get(url)
         .bearer_auth(access_token)
         .header("X-Colab-Tunnel", "Google")
         .send()
@@ -542,7 +562,7 @@ pub async fn assign_runtime(
 
     // If GET already returned an active runtime assignment, parse directly
     if get_val.get("endpoint").and_then(|v| v.as_str()).is_some() {
-        return parse_assigned_runtime(&get_val, accelerator);
+        return parse_assigned_runtime(&get_val, fallback_acc);
     }
 
     let xsrf = get_val
@@ -551,7 +571,7 @@ pub async fn assign_runtime(
         .ok_or_else(|| ColabError::Parse(format!("申卡握手未返回 XSRF token: {get_body}")))?;
 
     let post_resp = client
-        .post(&url)
+        .post(url)
         .bearer_auth(access_token)
         .header("X-Colab-Tunnel", "Google")
         .header("X-Goog-Colab-Token", xsrf)
@@ -570,7 +590,7 @@ pub async fn assign_runtime(
     }
     let post_val: serde_json::Value = serde_json::from_str(strip_xssi_prefix(&post_body))
         .map_err(|e| ColabError::Parse(e.to_string()))?;
-    parse_assigned_runtime(&post_val, accelerator)
+    parse_assigned_runtime(&post_val, fallback_acc)
 }
 
 fn parse_assigned_runtime(

@@ -111,6 +111,11 @@ export function renderModelsView(root, ctx) {
               </div>
               <div class="row">
                 ${
+                  !String(m.hfRepo || "").startsWith("gdrive://")
+                    ? `<button class="btn btn-sm" data-cpu-stage="${esc(m.id)}" title="用低费率 CPU 下载并存入 Google 云盘">☁ CPU入盘</button>`
+                    : ""
+                }
+                ${
                   isSelected
                     ? `<span class="badge badge-green" style="padding:4px 10px">已选中</span>`
                     : `<button class="btn btn-sm btn-primary" data-pick-model="${esc(m.id)}" data-pick-kind="${m.kind}">选用</button>`
@@ -290,6 +295,21 @@ export function renderModelsView(root, ctx) {
           store.connection = data.connection;
           showToast("已选用该模型");
           ctx.render();
+        } catch (e) {
+          showToast(String(e), "err");
+        }
+      };
+    });
+
+    root.querySelectorAll("[data-cpu-stage]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const msg = await invoke("stage_model_via_cpu", {
+            modelId: btn.dataset.cpuStage,
+            autoSwitchToGpu: false,
+          });
+          showToast(msg);
+          ctx.switchTab("console");
         } catch (e) {
           showToast(String(e), "err");
         }
