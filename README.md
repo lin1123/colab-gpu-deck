@@ -15,8 +15,8 @@
 
 ### 1. 控制台（Console）
 - **三模式一键切换**：支持 **大语言模型（`llama-server`）**、**图片模型（ComfyUI）**、**视频模型（ComfyUI）**。
-- **纯 Rust 原生 SSH 隧道**：通过 `tokio-tungstenite` + `russh` 直连 Colab `/colab/ssh` WebSocket 通道，支持内存级本地端口转发与保活心跳（60 秒 `keep-alive`）。
-- **实时遥测与计费监控**：每 3 秒通过 SSH 探针拉取远端 `nvidia-smi`、内存、磁盘与后台 GCS 上传进度；实时展示 GPU 算力/温度/功耗、VRAM/RAM/Disk 占用、账户余额、扣点速率、本次耗时与耗点估算。
+- **纯 Rust 原生 SSH 隧道**：通过 `tokio-tungstenite` + `russh` 直连 Colab `/colab/ssh` WebSocket 通道，支持内存级本地端口转发、每 45 分钟 OAuth 令牌自动续期，以及仅在真实用户活跃期内（空闲超 20 分钟自动停止）触发的保活心跳。
+- **实时遥测与计费监控**：每 5 秒通过 SSH 探针拉取远端 `nvidia-smi`、内存、磁盘与后台上传进度，前端采用局部就地更新不打断交互；实时展示 GPU 算力/温度/功耗、VRAM/RAM/Disk 占用、账户余额、扣点速率、本次耗时与耗点估算。
 - **一键关机 & 保留显卡热重启**：关机时主动调用 Colab `unassign` 接口释放实例停止扣点；切换模型或参数时支持保留当前 GPU 热重启服务。
 - **永久固定连接（配一次永不改）**：本地网关固定监听 `http://127.0.0.1:18400/v1`，内置 `sk-colab-...` 本地 API Key 鉴权与一键测速，支持直接打开 **Codex 终端** 或 **同步 WorkBuddy 配置**。
 
@@ -28,7 +28,7 @@
 - **严格分卡与反盲盒机制**：写代码 / 视频任务默认只保留 80GB/96GB 旗舰大卡（`G4 → A100 → H100`），通过 `nvidia-smi` 实测显存自动拒收 24GB L4 与 40GB A100 盲盒；画图任务默认锁定高性价比 24GB L4。
 - **温和巡逻防风控**：支持自定义巡逻间隔（默认 90 秒带随机抖动），遇到 HTTP `429` / `503` 自动执行指数退避。
 - **双云端持久化仓库（免费 Google Drive 优先 / GCS 可选）**：
-  - **Google Drive 大网盘模式（推荐 · \$0 额外费用）**：通过 `rclone` 绑定 1 个大容量 Google Drive 账号，多 Colab 算力账号共享模型缓存（支持 **LLM + ComfyUI 图片/视频权重**）；ComfyUI 生成作品（`output/`）与工作流（`user/`）支持**每 30 秒后台增量备份 + 关机前强制同步**，断连永不丢图。
+  - **Google Drive 大网盘模式（推荐 · \$0 额外费用）**：采用最小权限 `drive.file`（仅访问本应用创建的目录，不接触个人其他网盘文件），通过 `rclone`（内置 `--tpslimit 4` 限速）绑定 1 个大容量 Google Drive 账号，多账号共享 **LLM + ComfyUI 模型权重**；ComfyUI 生成作品（`output/`）与工作流（`user/`）支持**每 60 秒变更检测增量备份（无改动零请求）+ 关机前强制同步并擦除远端临时凭证**。
   - **GCS HMAC 内网秒装仓库（付费可选）**：原生实现 AWS S3 SigV4 签名直连 Google Cloud Storage XML API，远端通过 `s5cmd` 同区约 30 秒秒装缓存权重。
 - **网络代理与推理参数**：支持系统代理 / 手动 HTTP & SOCKS5 / 直连三种模式；支持最高 512K 独享上下文、`q8_0` KV Cache 量化、Flash Attention 及多模态看图开关。
 
@@ -205,11 +205,14 @@ colab-gpu-deck/
 
 ---
 
-## 免责声明
+## 合规声明与风险提示
 
-- 本工具仅作为 Google Colab 个人合法算力的桌面管理辅助客户端，请遵守 Google Colab 服务条款及相关算力使用政策。
-- 云端 GPU 会持续消耗 Google Colab 计算单元（Compute Units），使用完毕后请务必通过控制台「一键关机」或「账号」页确认释放实例，以免产生额外扣点。
-- 模型库检索直连第三方 Hugging Face 社区，下载与使用开源模型权重请遵守对应模型的开源协议与当地法律法规。
+- **非官方客户端与接口风险**：本工具通过 Google Colab 内部隧道接口（`colab.pa.googleapis.com` / `colab.research.google.com/tun/m`）连接算力，**并非 Google 官方支持的公开稳定 API**。Google 随时可能调整接口或对非官方客户端加以限制，任何情况下均**无法保证绝对不触发限流或封禁**。
+- **仅限合规付费交互使用**：请务必遵守 Google Colab 服务条款、FAQ 及生成式 AI 禁止使用政策：
+  - 强烈建议仅在**已购买 Compute Units 的付费账号（Colab Pro / Pro+ / Pay-As-You-Go）**上用于个人交互式开发与研究，避免在免费版运行 WebUI 或长时间后台推理服务。
+  - **严禁**利用多账号功能轮换免费额度或绕过 Google 的动态使用限制；多账号管理仅用于查看自有合规账号余额与及时关机防误扣点。
+  - 程序内置了单次轮询上限（6 轮）、盲盒拒收上限（3 次）、429/503 立即熔断退避以及空闲超 20 分钟自动停止 `keep-alive` 等护栏，但仍请勿高频手动反复申卡/退卡。
+- **计费与内容责任**：云端 GPU 会持续消耗 Google Colab 计算单元，使用完毕后请通过控制台「一键关机」或 Colab 官方网页核实实例已释放；下载和使用第三方 Hugging Face 模型及 Google Drive 存储内容请遵守对应许可协议与相关法律法规。
 
 ## 许可证
 

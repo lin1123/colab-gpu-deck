@@ -10,7 +10,7 @@ export function renderAccountsView(root, ctx) {
       <div class="row-between">
         <div>
           <div class="card-title">Google 多账号保险箱 (${cfg.accounts.length} 个)</div>
-          <div class="card-sub">全部账号合计剩余：${totalBalance.toFixed(1)} 点 · 不用切号即可看全家账单</div>
+          <div class="card-sub">全部账号合计剩余：${totalBalance.toFixed(1)} 点 · 仅用于合规管理自有付费账号余额与防忘关机，请勿通过多号轮换绕过 Colab 限额</div>
         </div>
         <div class="row">
           <button class="btn btn-icon" id="a-refresh-all" title="刷新全部账号余额与在线状态">↻</button>

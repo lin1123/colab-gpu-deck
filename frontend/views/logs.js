@@ -1,6 +1,29 @@
 import { esc } from "../app.js";
 
-const MODULES = ["ALL", "抢卡", "SSH", "远端部署", "云盘", "GCS", "网关", "账号", "联动", "系统"];
+const MODULES = ["ALL", "抢卡", "SSH", "远端部署", "云盘", "GCS", "网关", "账号", "联动", "合规", "系统"];
+
+export function appendLogLine(root, entry, filter) {
+  const box = root?.querySelector("#log-box");
+  if (!box) return false;
+  if (filter !== "ALL" && entry.module !== filter) return true;
+
+  const emptyHint = box.querySelector(".card-sub");
+  if (emptyHint) emptyHint.remove();
+
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const line = document.createElement("div");
+  line.className = `log-line log-lvl-${entry.level || "INFO"}`;
+  line.innerHTML = `<span class="log-ts">${esc(entry.timestamp)}</span><span class="log-mod">[${esc(entry.module)}]</span>${esc(entry.message)}`;
+  box.appendChild(line);
+
+  while (box.childElementCount > 500) {
+    box.firstElementChild.remove();
+  }
+  if (nearBottom) {
+    box.scrollTop = box.scrollHeight;
+  }
+  return true;
+}
 
 export function renderLogsView(root, ctx) {
   const { store, invoke, copyText, showToast } = ctx;

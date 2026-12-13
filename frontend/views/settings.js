@@ -59,10 +59,10 @@ export function renderSettingsView(root, ctx) {
         </label>
         <label class="checkbox-row">
           <input type="checkbox" id="s-gd-sync" ${gdrive.syncComfyOutputs ? "checked" : ""} />
-          <span>自动备份 ComfyUI 作品与工作流（每 30 秒增量上传 + 关机前强制同步，断连不丢图）</span>
+          <span>自动备份 ComfyUI 作品与工作流（每 60 秒变更检测增量上传 + 关机前强制同步，无改动零请求）</span>
         </label>
       </div>
-      <div class="setting-hint">说明：只需绑定 1 个大容量 Google Drive 账号，多 Colab 算力账号自动共用该网盘；所有输出采用增量复制，绝不会误删历史作品。</div>
+      <div class="setting-hint">说明：采用 drive.file 最小权限，仅访问本应用创建的目录，不读取你的其他网盘文件；关机前会自动擦除云端临时凭证。</div>
     `
       : `
       <div class="row-between mt-8">
@@ -113,7 +113,7 @@ export function renderSettingsView(root, ctx) {
 
       <div class="setting-row">
         <span class="setting-label">温和巡逻间隔 (秒)</span>
-        <input id="s-poll-secs" type="number" min="30" max="600" class="input setting-control" value="${cfg.gpuPolicy.pollIntervalSecs}" />
+        <input id="s-poll-secs" type="number" min="60" max="600" class="input setting-control" value="${Math.max(60, cfg.gpuPolicy.pollIntervalSecs)}" />
       </div>
     </div>
 
@@ -206,7 +206,7 @@ export function renderSettingsView(root, ctx) {
             codingVideoStrategy: root.querySelector("#s-coding-gpu").value,
             imageStrategy: root.querySelector("#s-image-gpu").value,
             reject40gbA100: true,
-            pollIntervalSecs: Number(root.querySelector("#s-poll-secs").value) || 90,
+            pollIntervalSecs: Math.max(60, Number(root.querySelector("#s-poll-secs").value) || 90),
           },
           llmParams: {
             quantMode: root.querySelector("#s-quant").value,

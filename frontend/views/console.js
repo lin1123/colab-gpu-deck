@@ -11,6 +11,74 @@ function maskApiKey(key) {
   return `${key.slice(0, 9)}••••••••${key.slice(-4)}`;
 }
 
+export function patchConsoleTelemetry(root, store) {
+  if (!root || !store.config || !store.telemetry) return false;
+  const gpuNameEl = root.querySelector("#t-gpu-name");
+  if (!gpuNameEl) return false;
+
+  const cfg = store.config;
+  const tel = store.telemetry;
+  const activeAccount = cfg.accounts.find((a) => a.isActive) || cfg.accounts[0];
+
+  const vramPct =
+    tel.vramTotalGb > 0 ? Math.min(100, Math.round((tel.vramUsedGb / tel.vramTotalGb) * 100)) : 0;
+  const ramPct =
+    tel.ramTotalGb > 0 ? Math.min(100, Math.round((tel.ramUsedGb / tel.ramTotalGb) * 100)) : 0;
+  const diskPct =
+    tel.diskTotalGb > 0 ? Math.min(100, Math.round((tel.diskUsedGb / tel.diskTotalGb) * 100)) : 0;
+  const latencyLabel =
+    tel.latencyMs != null
+      ? tel.tokensPerSec
+        ? `${tel.latencyMs}ms · ${tel.tokensPerSec}t/s`
+        : `${tel.latencyMs}ms`
+      : "--";
+
+  const setText = (sel, val) => {
+    const el = root.querySelector(sel);
+    if (el) el.textContent = val;
+  };
+  const setWidth = (sel, pct) => {
+    const el = root.querySelector(sel);
+    if (el) el.style.width = `${pct}%`;
+  };
+
+  setText("#t-status-title", tel.statusTitle);
+  setText("#t-status-sub", tel.statusSubtitle);
+  gpuNameEl.textContent = tel.gpuName;
+  setText("#t-gpu-util", `${tel.gpuUtilPct}% 算力`);
+  setText("#t-gpu-temp", `${tel.tempC}°C`);
+  setText("#t-gpu-power", `${tel.powerW}W`);
+  setText("#t-vram-val", `${tel.vramUsedGb.toFixed(1)} / ${tel.vramTotalGb.toFixed(0)} GB (${vramPct}%)`);
+  setWidth("#t-vram-bar", vramPct);
+  setText("#t-ram-val", `${tel.ramUsedGb.toFixed(1)} / ${tel.ramTotalGb.toFixed(0)} GB`);
+  setWidth("#t-ram-bar", ramPct);
+  setText("#t-disk-val", `${tel.diskUsedGb.toFixed(1)} / ${tel.diskTotalGb.toFixed(0)} GB`);
+  setWidth("#t-disk-bar", diskPct);
+  setText("#t-model-spec", tel.modelSpec);
+  setText("#t-ctx-val", `${tel.ctxActiveLabel} / ${tel.ctxMaxLabel}`);
+  setText("#t-lat-val", latencyLabel);
+  setText(
+    "#t-bal-val",
+    `${(activeAccount?.balanceCcu ?? tel.accountBalanceCcu).toFixed(1)} 点 · 剩${Math.round(tel.remainingHours)}h`
+  );
+  setText("#t-burn-val", `${tel.burnRatePerHour.toFixed(2)} 点/时`);
+  setText("#t-cost-val", `${formatDuration(tel.sessionElapsedSecs)} · ≈${tel.sessionCostCcu.toFixed(1)}点`);
+  setText("#t-last-prompt", `上次输入 ${tel.lastPromptTokens ?? 0} tok`);
+
+  const bannerHost = root.querySelector("#t-upload-banner");
+  if (bannerHost) {
+    const storageTargetLabel =
+      (cfg.storageBackend || "gdrive") === "gdrive" ? "Google Drive" : "GCS 仓库";
+    bannerHost.innerHTML = tel.gcsUpload?.active
+      ? `<div class="gcs-banner mt-8">
+           <span>☁ 后台存 ${storageTargetLabel} (${tel.gcsUpload.fileIndex}/${tel.gcsUpload.fileTotal}): ${esc(tel.gcsUpload.filename)}</span>
+           <strong>${tel.gcsUpload.percent}%</strong>
+         </div>`
+      : "";
+  }
+  return true;
+}
+
 export function renderConsoleView(root, ctx) {
   const { store, invoke, showToast, copyText, switchTab } = ctx;
   const cfg = store.config;
@@ -77,10 +145,10 @@ export function renderConsoleView(root, ctx) {
           </div>
           <div>
             <div class="row">
-              <span class="card-title">${esc(tel.statusTitle)}</span>
+              <span class="card-title" id="t-status-title">${esc(tel.statusTitle)}</span>
               <span class="badge badge-blue">${esc(tel.channelBadge || "原生 SSH")}</span>
             </div>
-            <div class="card-sub">${esc(tel.statusSubtitle)}</div>
+            <div class="card-sub" id="t-status-sub">${esc(tel.statusSubtitle)}</div>
           </div>
         </div>
         <button class="btn btn-icon" id="c-refresh" title="刷新状态">↻</button>
@@ -106,7 +174,7 @@ export function renderConsoleView(root, ctx) {
         <button class="btn btn-sm" id="c-hf-add">🔍 HF加模型</button>
       </div>
 
-      ${gcsHtml}
+      <div id="t-upload-banner">${gcsHtml}</div>
 
       <div class="row mt-10">
         ${
@@ -122,64 +190,64 @@ export function renderConsoleView(root, ctx) {
       <div class="row-between">
         <div class="row">
           <span>▦</span>
-          <span class="card-title">${esc(tel.gpuName)}</span>
+          <span class="card-title" id="t-gpu-name">${esc(tel.gpuName)}</span>
         </div>
         <div class="row">
-          <span class="badge badge-purple">${tel.gpuUtilPct}% 算力</span>
-          <span class="badge badge-amber">${tel.tempC}°C</span>
-          <span class="badge badge-gray">${tel.powerW}W</span>
+          <span class="badge badge-purple" id="t-gpu-util">${tel.gpuUtilPct}% 算力</span>
+          <span class="badge badge-amber" id="t-gpu-temp">${tel.tempC}°C</span>
+          <span class="badge badge-gray" id="t-gpu-power">${tel.powerW}W</span>
         </div>
       </div>
 
       <div class="bar-item">
         <div class="row-between">
           <span class="card-sub">GPU 显存 (VRAM)</span>
-          <span style="font-weight:600">${tel.vramUsedGb.toFixed(1)} / ${tel.vramTotalGb.toFixed(0)} GB (${vramPct}%)</span>
+          <span id="t-vram-val" style="font-weight:600">${tel.vramUsedGb.toFixed(1)} / ${tel.vramTotalGb.toFixed(0)} GB (${vramPct}%)</span>
         </div>
-        <div class="bar-track"><div class="bar-fill green" style="width:${vramPct}%"></div></div>
+        <div class="bar-track"><div id="t-vram-bar" class="bar-fill green" style="width:${vramPct}%"></div></div>
       </div>
 
       <div class="bar-item">
         <div class="row-between">
           <span class="card-sub">云端内存 (RAM)</span>
-          <span style="font-weight:600">${tel.ramUsedGb.toFixed(1)} / ${tel.ramTotalGb.toFixed(0)} GB</span>
+          <span id="t-ram-val" style="font-weight:600">${tel.ramUsedGb.toFixed(1)} / ${tel.ramTotalGb.toFixed(0)} GB</span>
         </div>
-        <div class="bar-track"><div class="bar-fill blue" style="width:${ramPct}%"></div></div>
+        <div class="bar-track"><div id="t-ram-bar" class="bar-fill blue" style="width:${ramPct}%"></div></div>
       </div>
 
       <div class="bar-item">
         <div class="row-between">
           <span class="card-sub">云端硬盘 (Disk)</span>
-          <span style="font-weight:600">${tel.diskUsedGb.toFixed(1)} / ${tel.diskTotalGb.toFixed(0)} GB</span>
+          <span id="t-disk-val" style="font-weight:600">${tel.diskUsedGb.toFixed(1)} / ${tel.diskTotalGb.toFixed(0)} GB</span>
         </div>
-        <div class="bar-track"><div class="bar-fill purple" style="width:${diskPct}%"></div></div>
+        <div class="bar-track"><div id="t-disk-bar" class="bar-fill purple" style="width:${diskPct}%"></div></div>
       </div>
     </div>
 
     <div class="metrics-grid">
       <div class="metric-cell">
         <div class="metric-label">模型规格</div>
-        <div class="metric-value">${esc(tel.modelSpec)}</div>
+        <div class="metric-value" id="t-model-spec">${esc(tel.modelSpec)}</div>
       </div>
       <div class="metric-cell">
         <div class="metric-label">独享上下文</div>
-        <div class="metric-value blue">${esc(tel.ctxActiveLabel)} / ${esc(tel.ctxMaxLabel)}</div>
+        <div class="metric-value blue" id="t-ctx-val">${esc(tel.ctxActiveLabel)} / ${esc(tel.ctxMaxLabel)}</div>
       </div>
       <div class="metric-cell">
         <div class="metric-label">延迟 / 吐字</div>
-        <div class="metric-value green">${esc(latencyLabel)}</div>
+        <div class="metric-value green" id="t-lat-val">${esc(latencyLabel)}</div>
       </div>
       <div class="metric-cell">
         <div class="metric-label">账户真实余额</div>
-        <div class="metric-value green">${(activeAccount?.balanceCcu ?? tel.accountBalanceCcu).toFixed(1)} 点 · 剩${Math.round(tel.remainingHours)}h</div>
+        <div class="metric-value green" id="t-bal-val">${(activeAccount?.balanceCcu ?? tel.accountBalanceCcu).toFixed(1)} 点 · 剩${Math.round(tel.remainingHours)}h</div>
       </div>
       <div class="metric-cell">
         <div class="metric-label">实时扣点速率</div>
-        <div class="metric-value amber">${tel.burnRatePerHour.toFixed(2)} 点/时</div>
+        <div class="metric-value amber" id="t-burn-val">${tel.burnRatePerHour.toFixed(2)} 点/时</div>
       </div>
       <div class="metric-cell">
         <div class="metric-label">本次时长 · 耗点</div>
-        <div class="metric-value">${formatDuration(tel.sessionElapsedSecs)} · ≈${tel.sessionCostCcu.toFixed(1)}点</div>
+        <div class="metric-value" id="t-cost-val">${formatDuration(tel.sessionElapsedSecs)} · ≈${tel.sessionCostCcu.toFixed(1)}点</div>
       </div>
     </div>
 
@@ -190,7 +258,7 @@ export function renderConsoleView(root, ctx) {
         <span class="badge badge-green">看图 ${tel.supportsVision ? "✓" : "×"}</span>
         <span class="badge badge-purple">思考: ${esc(tel.thinkingLevels)}</span>
       </div>
-      <span class="card-sub">上次输入 ${tel.lastPromptTokens ?? 0} tok</span>
+      <span class="card-sub" id="t-last-prompt">上次输入 ${tel.lastPromptTokens ?? 0} tok</span>
     </div>
 
     <div class="card">

@@ -7,8 +7,9 @@ use russh::client;
 use russh::keys::key::PrivateKeyWithHashAlg;
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::ChannelMsg;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -94,6 +95,14 @@ pub struct ActiveSshSession {
     handle: Arc<client::Handle<ColabSshHandler>>,
     ws_pump_task: JoinHandle<()>,
     forward_tasks: Vec<JoinHandle<()>>,
+    last_forward_activity_epoch: Arc<AtomicU64>,
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl ActiveSshSession {
@@ -195,7 +204,12 @@ impl ActiveSshSession {
             handle: Arc::new(handle),
             ws_pump_task,
             forward_tasks: Vec::new(),
+            last_forward_activity_epoch: Arc::new(AtomicU64::new(current_epoch_secs())),
         })
+    }
+
+    pub fn last_forward_activity_epoch_secs(&self) -> u64 {
+        self.last_forward_activity_epoch.load(Ordering::Relaxed)
     }
 
     /// Executes a command over SSH and captures stdout + stderr.
@@ -230,14 +244,17 @@ impl ActiveSshSession {
         let listener = TcpListener::bind(("127.0.0.1", local_port)).await?;
         let bound_port = listener.local_addr()?.port();
         let handle = Arc::clone(&self.handle);
+        let activity_ts = Arc::clone(&self.last_forward_activity_epoch);
 
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut inbound, peer)) = listener.accept().await else {
                     break;
                 };
+                activity_ts.store(current_epoch_secs(), Ordering::Relaxed);
                 let ssh_handle = Arc::clone(&handle);
                 let host = remote_host.clone();
+                let activity_inner = Arc::clone(&activity_ts);
                 tokio::spawn(async move {
                     if let Ok(channel) = ssh_handle
                         .channel_open_direct_tcpip(
@@ -251,6 +268,7 @@ impl ActiveSshSession {
                         let mut ssh_stream = channel.into_stream();
                         let _ =
                             tokio::io::copy_bidirectional(&mut inbound, &mut ssh_stream).await;
+                        activity_inner.store(current_epoch_secs(), Ordering::Relaxed);
                     }
                 });
             }

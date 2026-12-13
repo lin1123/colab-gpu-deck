@@ -9,10 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Google Drive 持久化仓库（`rclone` 零额外费用方案）**：
-  - 新增独立的大容量 Google Drive 账号 OAuth2 PKCE 授权与 Refresh Token 导入（令牌存入 Windows 凭据管理器，多 Colab 算力账号共享同一网盘）。
+  - 新增独立的大容量 Google Drive 账号 OAuth2 PKCE 授权（最小权限 `drive.file`）与 Refresh Token 导入，令牌存入 Windows 凭据管理器。
   - 在「配置」页支持自由切换 `Google Drive（免费大网盘）` 与 `GCS 存储桶（GCP 付费）`，实时展示网盘容量与已缓存模型统计。
-  - LLM（GGUF + `mmproj`）与 ComfyUI（图片 / 视频模型）全面接入 Google Drive 缓存读写（先高速拉取到本地 NVMe SSD 再推理，避免 FUSE 挂载卡顿）。
-  - ComfyUI 新增历史工作流开机自动恢复、每 30 秒后台增量备份（`rclone copy`，绝不误删历史作品）以及关机释放实例前强制同步（`FLUSH_SYNC_CMD`）。
+  - LLM（GGUF + `mmproj`）与 ComfyUI（图片 / 视频模型）全面接入 Google Drive 缓存读写，内置 `--tpslimit 4` 速率保护。
+  - ComfyUI 新增历史工作流开机自动恢复、每 60 秒文件指纹变更检测增量备份（无改动零 API 请求，绝不误删历史作品）以及关机前强制同步并擦除远端 `rclone.conf`。
+
+### Changed & Fixed
+- **性能优化**：
+  - 在 `AppState` 中缓存复用 `reqwest::Client`（按代理配置键控）并开启连接池与 TCP Keep-Alive，消除原先 15 处每次请求重建 TLS 根证书与连接池的开销；批量刷新多账号合并单次落盘。
+  - Google Drive 缓存目录容量统计改为 4 并发有界查询，降低 N+1 串行延迟。
+  - SSH 遥测探针周期从 3 秒优化为 5 秒；前端控制台改为局部 DOM 就地更新（不再打断下拉选框与文本复制），日志页改为单行增量追加。
+  - 消除 `proxy_gateway.rs` 运行时 `RwLock::read().unwrap()` 的潜在 panic。
+- **稳定性与合规护栏**：
+  - 修复会话运行超过 1 小时后 OAuth `access_token` 过期导致保活与关机释放（`unassign_runtime`）静默 401 失败的严重隐患：改为每 45 分钟主动续期，关机遇 401 自动续期重试并显式告警。
+  - `keep-alive` 改为真实活跃度门控（追踪本地网关与 SSH 端口转发流量），连续空闲超过 20 分钟自动停止发送保活。
+  - 申卡轮询增加硬上限（单次最多 6 轮、连续拒收盲盒卡最多 3 次、最小间隔 60 秒、候选间隔 5 秒），遇 HTTP 429/503 立即终止本轮其余候选并退避。
 
 ## [0.1.0] - 2026-12-13
 

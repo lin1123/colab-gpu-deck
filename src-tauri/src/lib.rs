@@ -26,7 +26,7 @@ use crate::core::vault::Vault;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -37,6 +37,7 @@ use tokio::task::JoinHandle;
 pub struct ActiveSessionHandle {
     pub account_id: String,
     pub access_token: String,
+    pub token_refreshed_at: Instant,
     pub runtime: Option<AssignedRuntime>,
     pub ssh: Option<Arc<Mutex<ActiveSshSession>>>,
     pub worker_task: Option<JoinHandle<()>>,
@@ -52,6 +53,7 @@ pub struct AppState {
     pub gateway: Arc<GatewayState>,
     pub local_api_key: String,
     pub session: Arc<Mutex<Option<ActiveSessionHandle>>>,
+    http_client_cache: RwLock<Option<(String, String, reqwest::Client)>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +84,45 @@ impl AppState {
         let snap = self.config.read().await.clone();
         let _ = app.emit("config-update", snap);
     }
+
+    pub async fn http_client(&self, proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
+        {
+            let guard = self.http_client_cache.read().await;
+            if let Some((_, _, client)) = guard
+                .as_ref()
+                .filter(|(mode, url, _)| mode == &proxy.mode && url == &proxy.url)
+            {
+                return Ok(client.clone());
+            }
+        }
+        let built = build_http_client(proxy).map_err(|e| e.to_string())?;
+        let mut guard = self.http_client_cache.write().await;
+        *guard = Some((proxy.mode.clone(), proxy.url.clone(), built.clone()));
+        Ok(built)
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn refresh_account_token(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    account_id: &str,
+) -> Result<String, String> {
+    let oauth = state.config.read().await.oauth.clone();
+    let rt = state
+        .vault
+        .get_account_refresh_token(account_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "未找到该账号的 Refresh Token".to_string())?;
+    colab_api::refresh_access_token(client, &oauth.client_id, &oauth.client_secret, &rt)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn format_ctx_label(ctx: u32) -> String {
@@ -231,7 +272,7 @@ async fn save_gcs_warehouse(
     payload: SaveGcsPayload,
 ) -> Result<GcsBucketStats, String> {
     let proxy = state.config.read().await.proxy.clone();
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
 
     let ep = if payload.endpoint.trim().is_empty() {
         "https://storage.googleapis.com".to_string()
@@ -301,7 +342,7 @@ async fn refresh_gcs_stats(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "尚未配置 GCS HMAC 密钥，请点击「换仓库」完成配置".to_string())?;
 
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let stats = gcs_store::fetch_bucket_stats(
         &client,
         &gcs_cfg.endpoint,
@@ -399,7 +440,7 @@ async fn connect_google_drive_oauth(
         )
     };
 
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let app_clone = app.clone();
     state
         .logger
@@ -461,7 +502,7 @@ async fn import_google_drive_refresh_token(
             cfg.gdrive.root_folder.clone(),
         )
     };
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let access_token =
         colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
             .await
@@ -497,7 +538,7 @@ async fn refresh_gdrive_stats(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "尚未绑定 Google Drive 账号，请点击「绑定网盘」完成授权".to_string())?;
 
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let access_token =
         colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
             .await
@@ -597,7 +638,7 @@ async fn save_hf_token(
     token: String,
 ) -> Result<String, String> {
     let proxy = state.config.read().await.proxy.clone();
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let username = hf_hub::verify_token(&client, &token)
         .await
         .map_err(|e| format!("HF Token 验证失败: {e}"))?;
@@ -630,7 +671,7 @@ async fn search_hf_models(
     tag: Option<String>,
 ) -> Result<Vec<HfSearchResult>, String> {
     let proxy = state.config.read().await.proxy.clone();
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let hf_token = state.vault.get_hf_token().ok().flatten();
     hf_hub::search_models(
         &client,
@@ -654,7 +695,7 @@ async fn inspect_hf_repo(
         let cfg = state.config.read().await;
         (cfg.proxy.clone(), cfg.llm_params.clone())
     };
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let hf_token = state.vault.get_hf_token().ok().flatten();
     hf_hub::inspect_repo(
         &client,
@@ -738,7 +779,7 @@ async fn add_google_account_oauth(
         )
     };
 
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let app_clone = app.clone();
     state
         .logger
@@ -817,7 +858,7 @@ async fn upsert_account_and_sync(
         .info("账号", format!("账号 {email} 已存入保险箱，正在同步余额与实例..."));
 
     // Attempt immediate sync; if OAuth client_id is not set yet during manual import, still succeed gracefully
-    let _ = sync_single_account(state, &account_id, access_token_opt).await;
+    let _ = sync_single_account(state, &account_id, access_token_opt, true).await;
     state.emit_config(app).await;
 
     let cfg = state.config.read().await;
@@ -832,12 +873,13 @@ async fn sync_single_account(
     state: &Arc<AppState>,
     account_id: &str,
     prefetched_access_token: Option<String>,
+    persist_config: bool,
 ) -> Result<(), String> {
     let (oauth, proxy) = {
         let cfg = state.config.read().await;
         (cfg.oauth.clone(), cfg.proxy.clone())
     };
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let access_token = if let Some(tok) = prefetched_access_token {
         tok
     } else {
@@ -876,7 +918,9 @@ async fn sync_single_account(
             }
         }
     }
-    let _ = state.vault.save_config(&cfg);
+    if persist_config {
+        let _ = state.vault.save_config(&cfg);
+    }
     Ok(())
 }
 
@@ -895,11 +939,15 @@ async fn refresh_all_accounts(
         .collect();
 
     for id in ids {
-        if let Err(e) = sync_single_account(&state, &id, None).await {
+        if let Err(e) = sync_single_account(&state, &id, None, false).await {
             state
                 .logger
                 .warn("账号", format!("刷新账号 {id} 失败: {e}"));
         }
+    }
+    {
+        let cfg = state.config.read().await;
+        let _ = state.vault.save_config(&cfg);
     }
     state.emit_config(&app).await;
     state.emit_telemetry(&app).await;
@@ -961,7 +1009,7 @@ async fn stop_account_machines(
         .get_account_refresh_token(&account_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "未找到该账号凭证".to_string())?;
-    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&proxy).await?;
     let access_token =
         colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
             .await
@@ -992,7 +1040,7 @@ async fn stop_account_machines(
         teardown_local_session(&app, &state).await;
     }
 
-    let _ = sync_single_account(&state, &account_id, Some(access_token)).await;
+    let _ = sync_single_account(&state, &account_id, Some(access_token), true).await;
     let msg = format!("已关停 {email} 下 {stopped} 台计费机器");
     state.logger.info("账号", &msg);
     state.emit_config(&app).await;
@@ -1057,7 +1105,7 @@ async fn start_session(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "当前账号缺少 OAuth Refresh Token，请重新登录".to_string())?;
 
-    let client = build_http_client(&cfg.proxy).map_err(|e| e.to_string())?;
+    let client = state.http_client(&cfg.proxy).await?;
     let access_token = colab_api::refresh_access_token(
         &client,
         &cfg.oauth.client_id,
@@ -1088,6 +1136,7 @@ async fn start_session(
         *sess = Some(ActiveSessionHandle {
             account_id: active_acc.id,
             access_token,
+            token_refreshed_at: Instant::now(),
             runtime: None,
             ssh: None,
             worker_task: Some(worker),
@@ -1110,11 +1159,17 @@ async fn run_provision_and_monitor_loop(
     app: AppHandle,
     state: Arc<AppState>,
     account_id: String,
-    access_token: String,
+    mut access_token: String,
     model: ModelItem,
 ) {
+    const MAX_POLL_ROUNDS: u32 = 6;
+    const MAX_BLIND_BOX_REJECTIONS: u32 = 3;
+    const TOKEN_REFRESH_INTERVAL_SECS: u64 = 45 * 60;
+    const TELEMETRY_INTERVAL_SECS: u64 = 5;
+    const IDLE_KEEPALIVE_CUTOFF_SECS: u64 = 20 * 60;
+
     let cfg = state.config.read().await.clone();
-    let client = match build_http_client(&cfg.proxy) {
+    let client = match state.http_client(&cfg.proxy).await {
         Ok(c) => c,
         Err(e) => {
             state.logger.error("抢卡", format!("HTTP 客户端初始化失败: {e}"));
@@ -1126,7 +1181,7 @@ async fn run_provision_and_monitor_loop(
     state.logger.info(
         "抢卡",
         format!(
-            "开始为模型 [{}] 巡逻抢卡，队列: {:?}",
+            "开始为模型 [{}] 申请算力（上限 {MAX_POLL_ROUNDS} 轮，候选队列 {:?}）",
             model.name, candidates
         ),
     );
@@ -1147,16 +1202,38 @@ async fn run_provision_and_monitor_loop(
         }
     };
 
+    let mut token_refreshed_at = Instant::now();
     let mut consecutive_503 = 0_u32;
+    let mut blind_box_rejections = 0_u32;
     let mut round = 0_u32;
     let mut established: Option<(AssignedRuntime, ActiveSshSession, String, u64)> = None;
 
     while established.is_none() {
+        if round >= MAX_POLL_ROUNDS {
+            let msg = format!(
+                "已连续尝试 {MAX_POLL_ROUNDS} 轮仍未分配到目标显卡，已自动停止轮询（避免触发 Google 风控），请稍后手动重试"
+            );
+            state.logger.warn("合规", &msg);
+            abort_failed_session(&app, &state, "轮询已自动停止", &msg).await;
+            return;
+        }
         round += 1;
-        for acc in &candidates {
+
+        if token_refreshed_at.elapsed().as_secs() >= TOKEN_REFRESH_INTERVAL_SECS {
+            if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
+                access_token = fresh;
+                token_refreshed_at = Instant::now();
+                sync_session_token(&state, &access_token, token_refreshed_at).await;
+            }
+        }
+
+        for (idx, acc) in candidates.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
             state
                 .logger
-                .info("抢卡", format!("第 {round} 轮尝试申请 {acc} 实例..."));
+                .info("抢卡", format!("第 {round}/{MAX_POLL_ROUNDS} 轮尝试申请 {acc} 实例..."));
             match colab_api::assign_runtime(&client, &access_token, acc).await {
                 Ok(rt) => {
                     consecutive_503 = 0;
@@ -1196,6 +1273,7 @@ async fn run_provision_and_monitor_loop(
                                         &parsed.gpu_name,
                                         parsed.vram_total_mib,
                                     ) {
+                                        blind_box_rejections += 1;
                                         state.logger.warn("抢卡", &reason);
                                         ssh_sess.shutdown();
                                         let _ = colab_api::unassign_runtime(
@@ -1204,6 +1282,15 @@ async fn run_provision_and_monitor_loop(
                                             &rt.endpoint,
                                         )
                                         .await;
+                                        if blind_box_rejections >= MAX_BLIND_BOX_REJECTIONS {
+                                            let msg = format!(
+                                                "连续拒收盲盒小卡达上限（{MAX_BLIND_BOX_REJECTIONS} 次），已自动停止以避免高频申卡/退卡触发 Colab 限制"
+                                            );
+                                            state.logger.warn("合规", &msg);
+                                            abort_failed_session(&app, &state, "已停止申卡（防风控）", &msg)
+                                                .await;
+                                            return;
+                                        }
                                         continue;
                                     }
                                     state.logger.info(
@@ -1250,9 +1337,31 @@ async fn run_provision_and_monitor_loop(
                 Err(ColabError::Backoff { status, .. }) => {
                     consecutive_503 += 1;
                     state.logger.warn(
-                        "抢卡",
-                        format!("触发 Google 限流/缺卡 (HTTP {status})，执行指数退避防风控"),
+                        "合规",
+                        format!(
+                            "触发 Google 限流/缺卡 (HTTP {status})，立即终止本轮其余候选并执行指数退避"
+                        ),
                     );
+                    break;
+                }
+                Err(ColabError::Unauthorized) => {
+                    state
+                        .logger
+                        .warn("账号", "Colab 令牌已过期 (HTTP 401)，正在尝试刷新令牌...");
+                    match refresh_account_token(&state, &client, &account_id).await {
+                        Ok(fresh) => {
+                            access_token = fresh;
+                            token_refreshed_at = Instant::now();
+                            sync_session_token(&state, &access_token, token_refreshed_at).await;
+                            break;
+                        }
+                        Err(err) => {
+                            let msg = format!("刷新 Google 账号令牌失败，请重新授权登录: {err}");
+                            state.logger.error("账号", &msg);
+                            abort_failed_session(&app, &state, "账号授权已失效", &msg).await;
+                            return;
+                        }
+                    }
                 }
                 Err(e) => {
                     state
@@ -1262,7 +1371,7 @@ async fn run_provision_and_monitor_loop(
             }
         }
 
-        if established.is_none() {
+        if established.is_none() && round < MAX_POLL_ROUNDS {
             let delay = next_poll_delay_secs(cfg.gpu_policy.poll_interval_secs, consecutive_503);
             state
                 .logger
@@ -1406,14 +1515,17 @@ async fn run_provision_and_monitor_loop(
         };
     }
     state.emit_telemetry(&app).await;
-    let _ = sync_single_account(&state, &account_id, Some(access_token.clone())).await;
+    let _ = sync_single_account(&state, &account_id, Some(access_token.clone()), true).await;
     state.emit_config(&app).await;
 
-    // Continuous 3-second telemetry & keep-alive loop
+    // Continuous 5-second telemetry + activity-gated keep-alive & automatic OAuth token refresh loop
     let started = Instant::now();
+    let online_started_epoch = now_epoch_secs();
+    state.gateway.touch_activity();
     let mut tick = 0_u64;
+    let mut idle_notice_logged = false;
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(TELEMETRY_INTERVAL_SECS)).await;
         tick += 1;
 
         let probe_res = {
@@ -1451,11 +1563,87 @@ async fn run_provision_and_monitor_loop(
             state.emit_telemetry(&app).await;
         }
 
-        // Send Colab keep-alive every 60 seconds (20 ticks)
-        if tick.is_multiple_of(20) {
-            let _ = colab_api::send_keep_alive(&client, &access_token, &runtime.endpoint).await;
+        // Proactively refresh Colab OAuth access_token every 45 minutes so keep-alive and shutdown unassign never fail with 401
+        if token_refreshed_at.elapsed().as_secs() >= TOKEN_REFRESH_INTERVAL_SECS {
+            match refresh_account_token(&state, &client, &account_id).await {
+                Ok(fresh) => {
+                    access_token = fresh;
+                    token_refreshed_at = Instant::now();
+                    sync_session_token(&state, &access_token, token_refreshed_at).await;
+                }
+                Err(e) => {
+                    state
+                        .logger
+                        .warn("账号", format!("定时刷新 Colab 访问令牌失败: {e}"));
+                }
+            }
+        }
+
+        // Send Colab keep-alive every 60 seconds (12 * 5s) ONLY while user has recent real activity (<= 20 min idle)
+        if tick.is_multiple_of(12) {
+            let gw_last = state.gateway.last_activity_epoch_secs();
+            let fwd_last = {
+                let guard = ssh_arc.lock().await;
+                guard.last_forward_activity_epoch_secs()
+            };
+            let last_active = gw_last.max(fwd_last).max(online_started_epoch);
+            let idle_secs = now_epoch_secs().saturating_sub(last_active);
+            if idle_secs <= IDLE_KEEPALIVE_CUTOFF_SECS {
+                idle_notice_logged = false;
+                if let Err(ColabError::Unauthorized) =
+                    colab_api::send_keep_alive(&client, &access_token, &runtime.endpoint).await
+                {
+                    if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
+                        access_token = fresh;
+                        token_refreshed_at = Instant::now();
+                        sync_session_token(&state, &access_token, token_refreshed_at).await;
+                    }
+                }
+            } else if !idle_notice_logged {
+                idle_notice_logged = true;
+                state.logger.warn(
+                    "合规",
+                    "检测到连续空闲超过 20 分钟，已停止发送自动 keep-alive，以遵守 Colab 空闲回收策略并避免空转扣点",
+                );
+            }
         }
     }
+}
+
+async fn sync_session_token(
+    state: &Arc<AppState>,
+    access_token: &str,
+    refreshed_at: Instant,
+) {
+    let mut sess = state.session.lock().await;
+    if let Some(handle) = sess.as_mut() {
+        handle.access_token = access_token.to_string();
+        handle.token_refreshed_at = refreshed_at;
+    }
+}
+
+async fn abort_failed_session(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    title: &str,
+    subtitle: &str,
+) {
+    {
+        let mut sess = state.session.lock().await;
+        sess.take();
+    }
+    {
+        let mut tel = state.telemetry.write().await;
+        let balance = tel.account_balance_ccu;
+        *tel = RuntimeTelemetry {
+            phase: SessionPhase::Offline,
+            status_title: title.to_string(),
+            status_subtitle: subtitle.to_string(),
+            account_balance_ccu: balance,
+            ..RuntimeTelemetry::default()
+        };
+    }
+    state.emit_telemetry(app).await;
 }
 
 #[tauri::command]
@@ -1479,7 +1667,7 @@ async fn hot_restart_session(
         .ok_or_else(|| "未找到当前选中模型".to_string())?;
     let hf_token = state.vault.get_hf_token().ok().flatten();
     let gcs_hmac = state.vault.get_gcs_hmac().ok().flatten();
-    let gdrive_auth = match build_http_client(&cfg.proxy) {
+    let gdrive_auth = match state.http_client(&cfg.proxy).await {
         Ok(client) => resolve_gdrive_auth(&state, &client, &cfg).await,
         Err(_) => None,
     };
@@ -1542,15 +1730,45 @@ async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
                 );
             }
         }
+        let mut shutdown_token = handle.access_token;
         if let Some(rt) = handle.runtime {
             let proxy = state.config.read().await.proxy.clone();
-            if let Ok(client) = build_http_client(&proxy) {
-                let _ = colab_api::unassign_runtime(&client, &handle.access_token, &rt.endpoint)
-                    .await;
-                state.logger.info(
-                    "抢卡",
-                    format!("已发送关机释放指令：{}（停止扣点）", rt.endpoint),
-                );
+            if let Ok(client) = state.http_client(&proxy).await {
+                if handle.token_refreshed_at.elapsed().as_secs() >= 45 * 60 {
+                    if let Ok(fresh) =
+                        refresh_account_token(state, &client, &handle.account_id).await
+                    {
+                        shutdown_token = fresh;
+                    }
+                }
+                let mut res =
+                    colab_api::unassign_runtime(&client, &shutdown_token, &rt.endpoint).await;
+                if matches!(res, Err(ColabError::Unauthorized)) {
+                    if let Ok(fresh) =
+                        refresh_account_token(state, &client, &handle.account_id).await
+                    {
+                        shutdown_token = fresh;
+                        res = colab_api::unassign_runtime(&client, &shutdown_token, &rt.endpoint)
+                            .await;
+                    }
+                }
+                match res {
+                    Ok(()) => {
+                        state.logger.info(
+                            "抢卡",
+                            format!("已发送关机释放指令：{}（停止扣点）", rt.endpoint),
+                        );
+                    }
+                    Err(e) => {
+                        state.logger.error(
+                            "抢卡",
+                            format!(
+                                "释放实例 {} 失败，请立即在 Colab 网页确认停机以免继续扣点: {e}",
+                                rt.endpoint
+                            ),
+                        );
+                    }
+                }
             }
         }
         if let Some(ssh_arc) = handle.ssh {
@@ -1558,7 +1776,7 @@ async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
                 ssh_mutex.into_inner().shutdown();
             }
         }
-        let _ = sync_single_account(state, &handle.account_id, Some(handle.access_token)).await;
+        let _ = sync_single_account(state, &handle.account_id, Some(shutdown_token), true).await;
     }
 
     {
@@ -1695,6 +1913,7 @@ pub fn run() {
         gateway: Arc::clone(&gateway),
         local_api_key,
         session: Arc::new(Mutex::new(None)),
+        http_client_cache: RwLock::new(None),
     });
 
     tauri::Builder::default()

@@ -59,6 +59,9 @@ pub struct OAuthTokenBundle {
 pub fn build_http_client(proxy: &ProxyConfig) -> Result<Client, ColabError> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
         .user_agent("ColabGPUDeck/0.1.0");
 
     match proxy.mode.as_str() {
@@ -133,10 +136,10 @@ pub fn is_gpu_accepted(
     }
 }
 
-/// Gentle polling delay with random jitter around base_secs (default 90s -> 75..105s)
+/// Gentle polling delay with random jitter around base_secs (minimum 60s floor)
 /// plus exponential backoff on 503/429 errors.
 pub fn next_poll_delay_secs(base_secs: u64, consecutive_503: u32) -> u64 {
-    let base = base_secs.max(30);
+    let base = base_secs.max(60);
     if consecutive_503 > 0 {
         let shift = consecutive_503.min(4);
         return (base * (1_u64 << shift)).min(1800);

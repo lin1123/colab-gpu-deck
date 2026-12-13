@@ -1,8 +1,8 @@
-import { renderConsoleView } from "./views/console.js";
+import { renderConsoleView, patchConsoleTelemetry } from "./views/console.js";
 import { renderModelsView } from "./views/models.js";
 import { renderSettingsView } from "./views/settings.js";
 import { renderAccountsView } from "./views/accounts.js";
-import { renderLogsView } from "./views/logs.js";
+import { renderLogsView, appendLogLine } from "./views/logs.js";
 
 const tauriInvoke = window.__TAURI__?.core?.invoke;
 const tauriListen = window.__TAURI__?.event?.listen;
@@ -193,8 +193,15 @@ function setupTopNav() {
 async function setupEventListeners() {
   if (!tauriListen) return;
   await tauriListen("telemetry-update", (e) => {
+    const prevPhase = store.telemetry?.phase;
     store.telemetry = e.payload;
-    if (store.activeTab === "console") renderCurrentView();
+    if (store.activeTab === "console") {
+      const root = document.getElementById("view-root");
+      if (prevPhase === e.payload?.phase && patchConsoleTelemetry(root, store)) {
+        return;
+      }
+      renderCurrentView();
+    }
   });
   await tauriListen("config-update", (e) => {
     store.config = e.payload;
@@ -206,7 +213,12 @@ async function setupEventListeners() {
   await tauriListen("log-line", (e) => {
     store.logs.push(e.payload);
     if (store.logs.length > 500) store.logs.shift();
-    if (store.activeTab === "logs") renderCurrentView();
+    if (store.activeTab === "logs") {
+      const root = document.getElementById("view-root");
+      if (!appendLogLine(root, e.payload, store.logModuleFilter)) {
+        renderCurrentView();
+      }
+    }
   });
 }
 

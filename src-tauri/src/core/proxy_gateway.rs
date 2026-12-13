@@ -8,8 +8,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -32,12 +33,21 @@ pub struct GatewayState {
     pub metrics: RwLock<GatewayMetrics>,
     pub logger: Arc<AppLogger>,
     pub http: Client,
+    last_activity_epoch: AtomicU64,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl GatewayState {
     pub fn new(api_key: String, model_id: String, logger: Arc<AppLogger>) -> Self {
         let http = Client::builder()
             .no_proxy()
+            .pool_idle_timeout(Duration::from_secs(90))
             .timeout(Duration::from_secs(600))
             .build()
             .expect("build local gateway reqwest client");
@@ -54,7 +64,24 @@ impl GatewayState {
             }),
             logger,
             http,
+            last_activity_epoch: AtomicU64::new(now_epoch_secs()),
         }
+    }
+
+    pub fn touch_activity(&self) {
+        self.last_activity_epoch
+            .store(now_epoch_secs(), Ordering::Relaxed);
+    }
+
+    pub fn last_activity_epoch_secs(&self) -> u64 {
+        self.last_activity_epoch.load(Ordering::Relaxed)
+    }
+
+    fn read_config(&self) -> GatewayRuntimeConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_upstream(&self, upstream: Option<String>, model_id: Option<String>) {
@@ -196,7 +223,7 @@ pub fn translate_responses_to_chat(payload: &Value, active_model_id: &str) -> Va
 }
 
 async fn handle_health(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
-    let cfg = state.config.read().unwrap().clone();
+    let cfg = state.read_config();
     Json(json!({
         "status": "ok",
         "upstreamOnline": cfg.upstream_base_url.is_some(),
@@ -208,7 +235,7 @@ async fn handle_models(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    let cfg = state.config.read().unwrap().clone();
+    let cfg = state.read_config();
     if !check_bearer_auth(&headers, &cfg.api_key) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -232,7 +259,7 @@ async fn handle_chat_completions(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    let cfg = state.config.read().unwrap().clone();
+    let cfg = state.read_config();
     if !check_bearer_auth(&headers, &cfg.api_key) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -240,6 +267,7 @@ async fn handle_chat_completions(
         )
             .into_response();
     }
+    state.touch_activity();
     let Some(upstream) = cfg.upstream_base_url else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -312,7 +340,7 @@ async fn handle_responses(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    let cfg = state.config.read().unwrap().clone();
+    let cfg = state.read_config();
     if !check_bearer_auth(&headers, &cfg.api_key) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -320,6 +348,7 @@ async fn handle_responses(
         )
             .into_response();
     }
+    state.touch_activity();
     let Some(upstream) = cfg.upstream_base_url else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -372,7 +401,7 @@ async fn handle_responses(
 }
 
 pub async fn run_speed_test(state: &Arc<GatewayState>, port: u16) -> SpeedTestResult {
-    let cfg = state.config.read().unwrap().clone();
+    let cfg = state.read_config();
     if cfg.upstream_base_url.is_none() {
         return SpeedTestResult {
             ok: false,

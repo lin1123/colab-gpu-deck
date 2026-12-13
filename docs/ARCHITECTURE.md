@@ -46,7 +46,7 @@ stateDiagram-v2
     ConnectingSsh --> PollingGpu: SSH 握手失败 / 盲盒小卡拒收 -> unassign
     ConnectingSsh --> DeployingModel: nvidia-smi 验卡通过
     DeployingModel --> Online: 引导脚本完成 + 本地端口转发就绪
-    Online --> Online: 每 3s SSH 遥测探针 / 每 60s Colab keep-alive
+    Online --> Online: 每 5s SSH 遥测探针 / 活跃期 60s keep-alive / 45m 令牌自动续期
     Online --> Online: hot_restart_session() 保留 GPU 热重启
     PollingGpu --> Offline: stop_session()
     ConnectingSsh --> Offline: stop_session()

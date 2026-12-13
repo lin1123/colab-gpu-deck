@@ -140,11 +140,11 @@ UPLOAD_TARGET=""
 GDRIVE_PREFIX="gdrive:$GDRIVE_ROOT/models/$MODEL_ID"
 GCS_PREFIX="s3://$GCS_BUCKET/$MODEL_ID"
 
-if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" "$GDRIVE_PREFIX/$GGUF_FILE" 2>/dev/null || true)" ]; then
+if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 4 "$GDRIVE_PREFIX/$GGUF_FILE" 2>/dev/null || true)" ]; then
   echo "[Google Drive] 命中网盘缓存，开始高速拉取到本地盘..."
-  rclone copy --config "$RCLONE_CONF" --transfers 8 --drive-chunk-size 128M "$GDRIVE_PREFIX/$GGUF_FILE" "$MODEL_DIR/"
-  if [ -n "$MMPROJ_FILE" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" "$GDRIVE_PREFIX/$MMPROJ_FILE" 2>/dev/null || true)" ]; then
-    rclone copy --config "$RCLONE_CONF" --transfers 4 --drive-chunk-size 128M "$GDRIVE_PREFIX/$MMPROJ_FILE" "$MODEL_DIR/"
+  rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 4 --drive-chunk-size 128M "$GDRIVE_PREFIX/$GGUF_FILE" "$MODEL_DIR/"
+  if [ -n "$MMPROJ_FILE" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 4 "$GDRIVE_PREFIX/$MMPROJ_FILE" 2>/dev/null || true)" ]; then
+    rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 2 --drive-chunk-size 128M "$GDRIVE_PREFIX/$MMPROJ_FILE" "$MODEL_DIR/"
   fi
 elif [ "$GCS_ENABLED" = "1" ] && s5cmd ls "$GCS_PREFIX/$GGUF_FILE" >/dev/null 2>&1; then
   echo "[GCS] 命中秒装缓存，开始内网极速拉取..."
@@ -203,7 +203,7 @@ if [ "$NEED_UPLOAD" = "1" ]; then
     [ -n "$MMPROJ_FILE" ] && [ -f "$MODEL_DIR/$MMPROJ_FILE" ] && TOTAL=2
     echo "1/$TOTAL|$GGUF_FILE|15" > /tmp/gcs_upload.log
     if [ "$UPLOAD_TARGET" = "gdrive" ]; then
-      rclone copy --config "$RCLONE_CONF" --drive-chunk-size 128M "$MODEL_DIR/$GGUF_FILE" "$GDRIVE_PREFIX/" >/dev/null 2>&1
+      rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --drive-chunk-size 128M "$MODEL_DIR/$GGUF_FILE" "$GDRIVE_PREFIX/" >/dev/null 2>&1
     else
       s5cmd cp "$MODEL_DIR/$GGUF_FILE" "$GCS_PREFIX/$GGUF_FILE" >/dev/null 2>&1
     fi
@@ -211,7 +211,7 @@ if [ "$NEED_UPLOAD" = "1" ]; then
     if [ "$TOTAL" = "2" ]; then
       echo "2/$TOTAL|$MMPROJ_FILE|30" > /tmp/gcs_upload.log
       if [ "$UPLOAD_TARGET" = "gdrive" ]; then
-        rclone copy --config "$RCLONE_CONF" --drive-chunk-size 128M "$MODEL_DIR/$MMPROJ_FILE" "$GDRIVE_PREFIX/" >/dev/null 2>&1
+        rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --drive-chunk-size 128M "$MODEL_DIR/$MMPROJ_FILE" "$GDRIVE_PREFIX/" >/dev/null 2>&1
       else
         s5cmd cp "$MODEL_DIR/$MMPROJ_FILE" "$GCS_PREFIX/$MMPROJ_FILE" >/dev/null 2>&1
       fi
@@ -321,7 +321,7 @@ mkdir -p "$MODEL_DIR" "$COMFY_DIR/output" "$COMFY_DIR/user"
 # 1. Restore saved ComfyUI workflows from Google Drive (if enabled)
 if [ "$GDRIVE_SYNC_OUTPUTS" = "1" ]; then
   echo "[Google Drive] 正在恢复历史 ComfyUI 工作流..."
-  rclone copy --config "$RCLONE_CONF" "gdrive:$GDRIVE_ROOT/comfy_user" "$COMFY_DIR/user" >/dev/null 2>&1 || true
+  rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 "gdrive:$GDRIVE_ROOT/comfy_user" "$COMFY_DIR/user" >/dev/null 2>&1 || true
 fi
 
 # 2. Fetch model weights (Google Drive / GCS cache-first, HF fallback)
@@ -330,9 +330,9 @@ UPLOAD_TARGET=""
 GDRIVE_MODEL_PREFIX="gdrive:$GDRIVE_ROOT/comfy_models/$MODEL_ID"
 GCS_MODEL_PREFIX="s3://$GCS_BUCKET/comfy_models/$MODEL_ID"
 
-if [ "$GDRIVE_CACHE" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" "$GDRIVE_MODEL_PREFIX" 2>/dev/null || true)" ]; then
+if [ "$GDRIVE_CACHE" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 4 "$GDRIVE_MODEL_PREFIX" 2>/dev/null || true)" ]; then
   echo "[Google Drive] 命中 ComfyUI 模型缓存，开始高速拉取..."
-  rclone copy --config "$RCLONE_CONF" --transfers 8 --drive-chunk-size 128M "$GDRIVE_MODEL_PREFIX" "$MODEL_DIR"
+  rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 4 --drive-chunk-size 128M "$GDRIVE_MODEL_PREFIX" "$MODEL_DIR"
 elif [ "$GCS_ENABLED" = "1" ] && s5cmd ls "$GCS_MODEL_PREFIX/*" >/dev/null 2>&1; then
   echo "[GCS] 命中 ComfyUI 模型缓存，开始内网拉取..."
   s5cmd cp "$GCS_MODEL_PREFIX/*" "$MODEL_DIR/"
@@ -367,7 +367,7 @@ if [ "$NEED_UPLOAD" = "1" ]; then
   (
     echo "1/1|$MODEL_ID|15" > /tmp/gcs_upload.log
     if [ "$UPLOAD_TARGET" = "gdrive" ]; then
-      rclone copy --config "$RCLONE_CONF" --transfers 4 --drive-chunk-size 128M "$MODEL_DIR" "$GDRIVE_MODEL_PREFIX" >/dev/null 2>&1
+      rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 3 --drive-chunk-size 128M "$MODEL_DIR" "$GDRIVE_MODEL_PREFIX" >/dev/null 2>&1
     else
       s5cmd cp "$MODEL_DIR/*" "$GCS_MODEL_PREFIX/" >/dev/null 2>&1
     fi
@@ -376,22 +376,29 @@ if [ "$NEED_UPLOAD" = "1" ]; then
   ) </dev/null >/dev/null 2>&1 &
 fi
 
-# 5. Setup incremental output & workflow backup script (never deletes remote history!)
+# 5. Setup change-detected incremental output & workflow backup (0 API calls when idle, never deletes history!)
 if [ "$GDRIVE_SYNC_OUTPUTS" = "1" ]; then
   cat > "$WORKDIR/sync_outputs.sh" <<SYNC_EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="/content/colab_deck/bin:\$PATH"
+STATE_FILE="/tmp/colab_deck_sync.sha"
+CUR_HASH=\$(find /content/ComfyUI/output /content/ComfyUI/user -type f -printf '%T@ %s %p\n' 2>/dev/null | sort | sha256sum | awk '{{print \$1}}')
+PREV_HASH=\$(cat "\$STATE_FILE" 2>/dev/null || true)
+if [ "\$CUR_HASH" = "\$PREV_HASH" ] && [ "\${{1:-}}" != "--force" ]; then
+  exit 0
+fi
 if [ -d "/content/ComfyUI/output" ]; then
-  rclone copy --config "/content/colab_deck/rclone.conf" --transfers 4 "/content/ComfyUI/output" "gdrive:$GDRIVE_ROOT/comfy_outputs" >/dev/null 2>&1 || true
+  rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 4 --tpslimit-burst 8 --transfers 3 "/content/ComfyUI/output" "gdrive:$GDRIVE_ROOT/comfy_outputs" >/dev/null 2>&1 || true
 fi
 if [ -d "/content/ComfyUI/user" ]; then
-  rclone copy --config "/content/colab_deck/rclone.conf" --update --transfers 4 "/content/ComfyUI/user" "gdrive:$GDRIVE_ROOT/comfy_user" >/dev/null 2>&1 || true
+  rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 4 --tpslimit-burst 8 --update --transfers 3 "/content/ComfyUI/user" "gdrive:$GDRIVE_ROOT/comfy_user" >/dev/null 2>&1 || true
 fi
+printf '%s' "\$CUR_HASH" > "\$STATE_FILE"
 SYNC_EOF
   chmod +x "$WORKDIR/sync_outputs.sh"
   pkill -f "colab_deck_sync_loop" >/dev/null 2>&1 || true
-  nohup bash -c 'exec -a colab_deck_sync_loop bash -c "while true; do sleep 30; /content/colab_deck/sync_outputs.sh || true; done"' </dev/null >/dev/null 2>&1 &
+  nohup bash -c 'exec -a colab_deck_sync_loop bash -c "while true; do sleep 60; /content/colab_deck/sync_outputs.sh || true; done"' </dev/null >/dev/null 2>&1 &
 fi
 
 echo "BOOTSTRAP_COMFY_READY"
@@ -402,8 +409,8 @@ echo "BOOTSTRAP_COMFY_READY"
 /// Telemetry probe command executed over the persistent SSH session every 3 seconds.
 pub const TELEMETRY_PROBE_CMD: &str = r#"nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || echo 'UNKNOWN,0,0,0,0,0'; echo '---MEM---'; free -m | awk '/Mem:/ {print $3","$2}'; echo '---DISK---'; df -BG / | awk 'NR==2 {gsub("G",""); print $3","$2}'; echo '---GCS---'; cat /tmp/gcs_upload.log 2>/dev/null || echo 'NONE'"#;
 
-/// Flushes any pending ComfyUI outputs & workflows to Google Drive right before unassigning the VM.
-pub const FLUSH_SYNC_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh ]; then /content/colab_deck/sync_outputs.sh && echo "SYNC_FLUSH_OK"; else echo "NO_SYNC_SCRIPT"; fi"#;
+/// Flushes any pending ComfyUI outputs & workflows to Google Drive and wipes remote rclone.conf before unassigning the VM.
+pub const FLUSH_SYNC_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh ]; then /content/colab_deck/sync_outputs.sh --force && rm -f /content/colab_deck/rclone.conf && echo "SYNC_FLUSH_OK"; else rm -f /content/colab_deck/rclone.conf; echo "NO_SYNC_SCRIPT"; fi"#;
 
 #[cfg(test)]
 mod tests {
@@ -469,7 +476,7 @@ mod tests {
         assert!(script.contains("GDRIVE_ENABLED=1"));
         assert!(script.contains("GCS_ENABLED=0"));
         assert!(script.contains("MyColabCache"));
-        assert!(script.contains("rclone copy --config \"$RCLONE_CONF\""));
+        assert!(script.contains("rclone copy --config \"$RCLONE_CONF\" --tpslimit 4"));
         assert!(script.contains("/tmp/gcs_upload.log"));
     }
 
@@ -507,5 +514,8 @@ mod tests {
         assert!(script.contains("comfy_outputs"));
         assert!(script.contains("comfy_user"));
         assert!(script.contains("sync_outputs.sh"));
+        assert!(script.contains("--tpslimit 4"));
+        assert!(script.contains("colab_deck_sync.sha"));
+        assert!(FLUSH_SYNC_CMD.contains("rm -f /content/colab_deck/rclone.conf"));
     }
 }

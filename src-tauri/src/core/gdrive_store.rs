@@ -1,13 +1,16 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{Duration, Utc};
+use futures_util::{stream, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
+/// Least-privilege Google Drive scope: only accesses files/folders created by this app,
+/// while still supporting `about.get` storage quota queries.
 pub const GDRIVE_OAUTH_SCOPES: &str =
-    "openid email profile https://www.googleapis.com/auth/drive";
+    "openid email profile https://www.googleapis.com/auth/drive.file";
 const GDRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 
 #[derive(Debug, Error)]
@@ -77,7 +80,7 @@ pub fn build_rclone_conf_base64(
     if !client_secret.trim().is_empty() {
         conf.push_str(&format!("client_secret = {}\n", client_secret.trim()));
     }
-    conf.push_str("scope = drive\n");
+    conf.push_str("scope = drive.file\n");
     conf.push_str(&format!("token = {token_json}\n"));
 
     STANDARD.encode(conf.as_bytes())
@@ -260,10 +263,17 @@ pub async fn fetch_drive_stats(
                 continue;
             };
             cached_count += model_dirs.len() as u32;
-            for dir_id in model_dirs {
-                if let Ok(sz) = sum_folder_direct_files(client, access_token, &dir_id).await {
-                    total_bytes = total_bytes.saturating_add(sz);
-                }
+            let sizes: Vec<u64> = stream::iter(model_dirs)
+                .map(|dir_id| async move {
+                    sum_folder_direct_files(client, access_token, &dir_id)
+                        .await
+                        .unwrap_or(0)
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+            for sz in sizes {
+                total_bytes = total_bytes.saturating_add(sz);
             }
         }
     }
@@ -298,6 +308,7 @@ mod tests {
         assert!(decoded.contains("type = drive"));
         assert!(decoded.contains("client_id = cid-123"));
         assert!(decoded.contains("client_secret = csec-456"));
+        assert!(decoded.contains("scope = drive.file"));
         assert!(decoded.contains("\"refresh_token\":\"ref-tok\""));
     }
 
