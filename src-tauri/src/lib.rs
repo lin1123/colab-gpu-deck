@@ -17,7 +17,7 @@ use crate::core::models::{
 use crate::core::proxy_gateway::{self, GatewayState};
 use crate::core::remote_scripts::{
     build_comfy_bootstrap_script, build_cpu_stage_model_script, build_llm_bootstrap_script,
-    GdriveRuntimeAuth, RemoteBootstrapParams, CPU_STAGE_STATUS_CMD, FLUSH_SYNC_CMD,
+    GdriveRuntimeAuth, RemoteBootstrapParams, CPU_TELEMETRY_AND_STATUS_CMD, FLUSH_SYNC_CMD,
     MANUAL_SYNC_NOW_CMD, TELEMETRY_PROBE_CMD,
 };
 use crate::core::ssh_tunnel::{
@@ -240,8 +240,11 @@ async fn save_settings(
         }
         cfg.gcs.enable_cache = payload.gcs_enable_cache;
         if !payload.gdrive_root_folder.trim().is_empty() {
-            cfg.gdrive.root_folder =
-                gdrive_store::normalize_root_folder(&payload.gdrive_root_folder);
+            let normalized = gdrive_store::normalize_root_folder(&payload.gdrive_root_folder);
+            if cfg.gdrive.root_folder != normalized {
+                cfg.gdrive.root_folder = normalized;
+                cfg.gdrive.outputs_folder_id = None;
+            }
         }
         cfg.gdrive.enable_cache = payload.gdrive_enable_cache;
         cfg.gdrive.sync_comfy_outputs = payload.gdrive_sync_comfy_outputs;
@@ -1447,6 +1450,7 @@ async fn run_cpu_stage_worker(
                     &rt.proxy_token,
                     "root",
                     Arc::clone(&keypair.private_key),
+                    &cfg.proxy,
                 )
                 .await
                 {
@@ -1548,11 +1552,21 @@ async fn run_cpu_stage_worker(
         let guard = ssh_arc.lock().await;
         guard.exec_command(&script).await
     };
-    if let Err(e) = launch_res {
-        state.logger.error("云盘", format!("下发 CPU 搬运脚本失败: {e}"));
-        let _ = colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
-        abort_failed_session(&app, &state, "CPU 搬运启动失败", &e.to_string()).await;
-        return;
+    match launch_res {
+        Ok((out, code)) if code != 0 => {
+            let detail = format!("下发 CPU 搬运脚本异常 (exit={code}): {}", out.trim());
+            state.logger.error("云盘", &detail);
+            let _ = colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
+            abort_failed_session(&app, &state, "CPU 搬运启动失败", &detail).await;
+            return;
+        }
+        Err(e) => {
+            state.logger.error("云盘", format!("下发 CPU 搬运脚本失败: {e}"));
+            let _ = colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
+            abort_failed_session(&app, &state, "CPU 搬运启动失败", &e.to_string()).await;
+            return;
+        }
+        Ok(_) => {}
     }
 
     state.logger.info(
@@ -1562,6 +1576,7 @@ async fn run_cpu_stage_worker(
 
     let started = Instant::now();
     let mut tick = 0_u64;
+    let mut consecutive_ssh_errors = 0_u32;
     let mut stage_ok = false;
     let mut stage_msg = String::new();
     let mut last_log_tail = String::new();
@@ -1570,57 +1585,69 @@ async fn run_cpu_stage_worker(
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         tick += 1;
 
-        // Update Disk/RAM/Upload progress telemetry
+        // Unified single SSH channel probe (Disk/RAM/Upload progress + CPU stage status & logs)
         let probe_res = {
             let guard = ssh_arc.lock().await;
-            guard.exec_command(TELEMETRY_PROBE_CMD).await
+            guard.exec_command(CPU_TELEMETRY_AND_STATUS_CMD).await
         };
-        if let Ok((raw, _)) = probe_res {
-            let parsed = parse_telemetry_output(&raw);
-            let elapsed = started.elapsed().as_secs();
-            let cost = ((elapsed as f64 / 3600.0) * 0.07 * 100.0).round() / 100.0;
-            let mut tel = state.telemetry.write().await;
-            tel.ram_used_gb = ((parsed.ram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-            tel.ram_total_gb = ((parsed.ram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-            tel.disk_used_gb = parsed.disk_used_gb;
-            tel.disk_total_gb = parsed.disk_total_gb;
-            tel.gcs_upload = parsed.gcs_upload;
-            tel.session_elapsed_secs = elapsed;
-            tel.session_cost_ccu = cost;
-            drop(tel);
-            state.emit_telemetry(&app).await;
-        }
+        match probe_res {
+            Ok((raw, _)) => {
+                consecutive_ssh_errors = 0;
+                let parsed = parse_telemetry_output(&raw);
+                let elapsed = started.elapsed().as_secs();
+                let cost = ((elapsed as f64 / 3600.0) * 0.07 * 100.0).round() / 100.0;
+                {
+                    let mut tel = state.telemetry.write().await;
+                    tel.ram_used_gb = ((parsed.ram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+                    tel.ram_total_gb =
+                        ((parsed.ram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+                    tel.disk_used_gb = parsed.disk_used_gb;
+                    tel.disk_total_gb = parsed.disk_total_gb;
+                    tel.gcs_upload = parsed.gcs_upload;
+                    tel.session_elapsed_secs = elapsed;
+                    tel.session_cost_ccu = cost;
+                }
+                state.emit_telemetry(&app).await;
 
-        // Check CPU stage job status
-        let status_res = {
-            let guard = ssh_arc.lock().await;
-            guard.exec_command(CPU_STAGE_STATUS_CMD).await
-        };
-        if let Ok((out, _)) = status_res {
-            let mut parts = out.splitn(2, "---LOG---");
-            let status_line = parts.next().unwrap_or("").trim();
-            let log_tail = parts.next().unwrap_or("").trim();
-            if !log_tail.is_empty() && log_tail != last_log_tail {
-                if let Some(latest) = log_tail.lines().last().map(str::trim) {
-                    if !latest.is_empty() {
-                        state.logger.info("云盘", latest);
+                if let Some((_, stage_rest)) = raw.split_once("---CPUSTAGE---") {
+                    let mut parts = stage_rest.splitn(2, "---LOG---");
+                    let status_line = parts.next().unwrap_or("").trim();
+                    let log_tail = parts.next().unwrap_or("").trim();
+                    if !log_tail.is_empty() && log_tail != last_log_tail {
+                        if let Some(latest) =
+                            log_tail.lines().last().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            state.logger.info("云盘", latest);
+                        }
+                        last_log_tail = log_tail.to_string();
+                    }
+
+                    if status_line == "DONE" {
+                        stage_ok = true;
+                        stage_msg = format!("{} 已通过 CPU 完整存入云盘", model.name);
+                        break;
+                    } else if status_line == "ALREADY_CACHED" {
+                        stage_ok = true;
+                        stage_msg = format!("{} 云盘中已存在缓存，无需重复搬运", model.name);
+                        break;
+                    } else if status_line.starts_with("FAILED") {
+                        stage_ok = false;
+                        stage_msg = format!("CPU 搬运失败 ({status_line}): {log_tail}");
+                        break;
                     }
                 }
-                last_log_tail = log_tail.to_string();
             }
-
-            if status_line == "DONE" {
-                stage_ok = true;
-                stage_msg = format!("{} 已通过 CPU 完整存入云盘", model.name);
-                break;
-            } else if status_line == "ALREADY_CACHED" {
-                stage_ok = true;
-                stage_msg = format!("{} 云盘中已存在缓存，无需重复搬运", model.name);
-                break;
-            } else if status_line.starts_with("FAILED") {
-                stage_ok = false;
-                stage_msg = format!("CPU 搬运失败 ({status_line}): {log_tail}");
-                break;
+            Err(e) => {
+                consecutive_ssh_errors += 1;
+                state.logger.warn(
+                    "SSH",
+                    format!("CPU 搬运探针失败 ({consecutive_ssh_errors}/3): {e}"),
+                );
+                if consecutive_ssh_errors >= 3 {
+                    stage_ok = false;
+                    stage_msg = format!("CPU 实例 SSH 连续 3 次失联，搬运中断: {e}");
+                    break;
+                }
             }
         }
 
@@ -1822,6 +1849,7 @@ async fn run_provision_and_monitor_loop(
                         &rt.proxy_token,
                         "root",
                         Arc::clone(&keypair.private_key),
+                        &cfg.proxy,
                     )
                     .await
                     {
@@ -1950,12 +1978,24 @@ async fn run_provision_and_monitor_loop(
         return;
     };
 
+    // CRITICAL P0: Register runtime IMMEDIATELY before long download/deploy so clicking Stop ALWAYS unassigns the GPU!
+    let burn_rate = default_burn_rate_for_gpu(&gpu_name);
+    {
+        let mut sess = state.session.lock().await;
+        if let Some(handle) = sess.as_mut() {
+            handle.runtime = Some(runtime.clone());
+            handle.burn_rate_per_hour = burn_rate;
+            handle.started_at = Instant::now();
+        }
+    }
+
     // Deploy remote inference engine (llama-server or ComfyUI)
     {
         let mut tel = state.telemetry.write().await;
         tel.phase = SessionPhase::DeployingModel;
         tel.gpu_name = gpu_name.clone();
         tel.vram_total_gb = ((vram_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+        tel.burn_rate_per_hour = burn_rate;
         tel.status_title = if cfg.storage_backend == "gdrive" && cfg.gdrive.token_configured {
             "模型部署中（Google Drive 缓存 / HF 拉取）...".to_string()
         } else {
@@ -1988,20 +2028,59 @@ async fn run_provision_and_monitor_loop(
     };
 
     state.logger.info("远端部署", "正在通过原生 SSH 下发模型启动脚本...");
-    match ssh_sess.exec_command(&script).await {
+    let deploy_err: Option<String> = match ssh_sess.exec_command(&script).await {
         Ok((out, code)) => {
-            state
-                .logger
-                .info("远端部署", format!("远端引导完成 (exit={code})"));
             if !out.trim().is_empty() {
-                for line in out.lines().rev().take(4) {
-                    state.logger.info("远端部署", line.trim());
+                for line in out.lines().rev().take(6) {
+                    if code == 0 {
+                        state.logger.info("远端部署", line.trim());
+                    } else {
+                        state.logger.error("远端部署", line.trim());
+                    }
                 }
             }
+            if code == 0 {
+                state
+                    .logger
+                    .info("远端部署", "远端安装、配置与健康检查全部通过 (exit=0)");
+                None
+            } else {
+                let tail = out
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("请查看日志详情")
+                    .trim();
+                Some(format!("远端引导失败 (exit={code}): {tail}"))
+            }
         }
-        Err(e) => {
-            state.logger.error("远端部署", format!("执行远端引导脚本失败: {e}"));
+        Err(e) => Some(format!("执行远端引导脚本失败: {e}")),
+    };
+
+    if let Some(err_msg) = deploy_err {
+        state.logger.error("远端部署", &err_msg);
+        ssh_sess.shutdown();
+        let mut unassign_res =
+            colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
+        if matches!(unassign_res, Err(ColabError::Unauthorized)) {
+            if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
+                access_token = fresh;
+                unassign_res =
+                    colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
+            }
         }
+        match unassign_res {
+            Ok(()) => state.logger.info(
+                "抢卡",
+                format!("部署失败，已自动释放显卡实例 {}（止损停扣点）", runtime.endpoint),
+            ),
+            Err(e) => state.logger.error(
+                "抢卡",
+                format!("部署失败且释放实例 {} 异常，请立即去 Colab 网页停机: {e}", runtime.endpoint),
+            ),
+        }
+        abort_failed_session(&app, &state, "远端部署失败（已自动关机）", &err_msg).await;
+        return;
     }
 
     // Start local TCP port forward into the fixed gateway / ComfyUI port
@@ -2037,15 +2116,11 @@ async fn run_provision_and_monitor_loop(
         }
     }
 
-    let burn_rate = default_burn_rate_for_gpu(&gpu_name);
     let ssh_arc = Arc::new(Mutex::new(ssh_sess));
     {
         let mut sess = state.session.lock().await;
         if let Some(handle) = sess.as_mut() {
-            handle.runtime = Some(runtime.clone());
             handle.ssh = Some(Arc::clone(&ssh_arc));
-            handle.burn_rate_per_hour = burn_rate;
-            handle.started_at = Instant::now();
         }
     }
 
@@ -2089,6 +2164,7 @@ async fn run_provision_and_monitor_loop(
     let online_started_epoch = now_epoch_secs();
     state.gateway.touch_activity();
     let mut tick = 0_u64;
+    let mut consecutive_ssh_errors = 0_u32;
     let mut idle_notice_logged = false;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(TELEMETRY_INTERVAL_SECS)).await;
@@ -2099,35 +2175,52 @@ async fn run_provision_and_monitor_loop(
             guard.exec_command(TELEMETRY_PROBE_CMD).await
         };
 
-        if let Ok((raw, _)) = probe_res {
-            let parsed = parse_telemetry_output(&raw);
-            let elapsed = started.elapsed().as_secs();
-            let cost = ((elapsed as f64 / 3600.0) * burn_rate * 10.0).round() / 10.0;
-            let metrics = state.gateway.get_metrics();
+        match probe_res {
+            Ok((raw, _)) => {
+                consecutive_ssh_errors = 0;
+                let parsed = parse_telemetry_output(&raw);
+                let elapsed = started.elapsed().as_secs();
+                let cost = ((elapsed as f64 / 3600.0) * burn_rate * 10.0).round() / 10.0;
+                let metrics = state.gateway.get_metrics();
 
-            let mut tel = state.telemetry.write().await;
-            tel.gpu_name = parsed.gpu_name;
-            tel.gpu_util_pct = parsed.gpu_util_pct;
-            tel.temp_c = parsed.temp_c;
-            tel.power_w = parsed.power_w;
-            tel.vram_used_gb = ((parsed.vram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-            tel.vram_total_gb = ((parsed.vram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-            tel.ram_used_gb = ((parsed.ram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-            tel.ram_total_gb = ((parsed.ram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-            tel.disk_used_gb = parsed.disk_used_gb;
-            tel.disk_total_gb = parsed.disk_total_gb;
-            tel.gcs_upload = parsed.gcs_upload;
-            tel.output_sync = parsed.output_sync;
-            tel.session_elapsed_secs = elapsed;
-            tel.session_cost_ccu = cost;
-            tel.latency_ms = metrics.last_latency_ms;
-            tel.tokens_per_sec = metrics.last_tokens_per_sec;
-            tel.last_prompt_tokens = metrics.last_prompt_tokens;
-            if burn_rate > 0.01 && tel.account_balance_ccu > 0.0 {
-                tel.remaining_hours = (tel.account_balance_ccu / burn_rate).floor();
+                let mut tel = state.telemetry.write().await;
+                tel.gpu_name = parsed.gpu_name;
+                tel.gpu_util_pct = parsed.gpu_util_pct;
+                tel.temp_c = parsed.temp_c;
+                tel.power_w = parsed.power_w;
+                tel.vram_used_gb = ((parsed.vram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+                tel.vram_total_gb = ((parsed.vram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+                tel.ram_used_gb = ((parsed.ram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+                tel.ram_total_gb = ((parsed.ram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+                tel.disk_used_gb = parsed.disk_used_gb;
+                tel.disk_total_gb = parsed.disk_total_gb;
+                tel.gcs_upload = parsed.gcs_upload;
+                tel.output_sync = parsed.output_sync;
+                tel.session_elapsed_secs = elapsed;
+                tel.session_cost_ccu = cost;
+                tel.latency_ms = metrics.last_latency_ms;
+                tel.tokens_per_sec = metrics.last_tokens_per_sec;
+                tel.last_prompt_tokens = metrics.last_prompt_tokens;
+                if burn_rate > 0.01 && tel.account_balance_ccu > 0.0 {
+                    tel.remaining_hours = (tel.account_balance_ccu / burn_rate).floor();
+                }
+                drop(tel);
+                state.emit_telemetry(&app).await;
             }
-            drop(tel);
-            state.emit_telemetry(&app).await;
+            Err(e) => {
+                consecutive_ssh_errors += 1;
+                state.logger.warn(
+                    "SSH",
+                    format!("在线遥测探针失败 ({consecutive_ssh_errors}/3): {e}"),
+                );
+                if consecutive_ssh_errors >= 3 {
+                    let msg = "SSH 隧道连续 3 次探测失败，云端实例可能已断线或被回收，请核验 Colab 状态";
+                    state.logger.error("SSH", msg);
+                    state.gateway.set_upstream(None, None);
+                    abort_failed_session(&app, &state, "SSH 连接已断开", msg).await;
+                    return;
+                }
+            }
         }
 
         // Proactively refresh Colab OAuth access_token every 45 minutes so keep-alive and shutdown unassign never fail with 401
@@ -2261,12 +2354,75 @@ async fn hot_restart_session(
     state
         .logger
         .info("远端部署", format!("保留当前 GPU 显卡，正在热重启并加载 [{}]...", model.name));
-    let guard = ssh_arc.lock().await;
-    guard
+    let mut guard = ssh_arc.lock().await;
+    let (out, code) = guard
         .exec_command(&script)
         .await
         .map_err(|e| format!("热重启失败: {e}"))?;
-    state.gateway.set_model_id(model.id.clone());
+    if code != 0 {
+        let tail = out
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("请查看日志")
+            .trim();
+        let err = format!("热重启引导失败 (exit={code}): {tail}");
+        state.logger.error("远端部署", &err);
+        return Err(err);
+    }
+
+    // Ensure local port forward & gateway upstream match the new model's kind (handles LLM <-> ComfyUI switch)
+    match model.kind {
+        ModelKind::Llm => {
+            let local_port = guard
+                .start_local_forward(0, "127.0.0.1".to_string(), 8080)
+                .await
+                .map_err(|e| format!("热重启建立 LLM 转发失败: {e}"))?;
+            state.gateway.set_upstream(
+                Some(format!("http://127.0.0.1:{local_port}")),
+                Some(model.id.clone()),
+            );
+        }
+        ModelKind::Image | ModelKind::Video => {
+            state.gateway.set_upstream(None, Some(model.id.clone()));
+            if let Err(e) = guard
+                .start_local_forward(18488, "127.0.0.1".to_string(), 8188)
+                .await
+            {
+                // Port 18488 may already be bound by our own session's existing ComfyUI forward
+                state
+                    .logger
+                    .info("网关", format!("ComfyUI 本地转发复用或提示: {e}"));
+            }
+        }
+    }
+    drop(guard);
+
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.status_title = match model.kind {
+            ModelKind::Llm => "写代码在线".to_string(),
+            ModelKind::Image => "画图引擎在线".to_string(),
+            ModelKind::Video => "视频引擎在线".to_string(),
+        };
+        tel.status_subtitle = match model.kind {
+            ModelKind::Llm => "写代码大脑在线（可直接用 Codex / WorkBuddy）".to_string(),
+            _ => "ComfyUI 云端大卡在线（本地 http://127.0.0.1:18488）".to_string(),
+        };
+        tel.model_spec = format!(
+            "{} · {:.1}GB",
+            model.selected_quant.as_deref().unwrap_or("BF16"),
+            model.est_size_gb
+        );
+        tel.ctx_active_label = format_ctx_label(cfg.llm_params.context_size);
+        tel.supports_vision = cfg.llm_params.enable_vision;
+        tel.comfy_url = if model.kind != ModelKind::Llm {
+            Some("http://127.0.0.1:18488".to_string())
+        } else {
+            None
+        };
+    }
+
     state.logger.info("远端部署", "热重启完成，永久固定连接继续可用");
     state.emit_telemetry(&app).await;
     Ok("热重启完成".to_string())

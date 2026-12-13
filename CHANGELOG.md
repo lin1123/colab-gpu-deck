@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 模型库新增 **「☁ 扫云盘」** 一键扫描并导入 Google 云端硬盘中的 LLM / 图片 / 视频权重目录（支持纯云盘 `gdrive://` 来源，无需依赖 Hugging Face）。
   - 连接显卡后自动从 Google Drive 下载并完成安装配置：LLM 自动识别单文件/分片 GGUF 与 `mmproj` 并执行 `8080/health` 校验；ComfyUI 自动安装 `imageio-ffmpeg`、生成 `extra_model_paths.yaml` 并智能符号链接归位各类权重子目录，等待 `8188` 端口就绪。
   - 图片/视频生成作品采用 15 秒本地零请求变更检测 + `--min-age 3s` 防半截文件上传自动增量回传至 `comfy_outputs/`；控制台实时展示已上传作品数与最新文件名，并提供「☁ 立即同步」与「📂 打开云盘作品」快捷入口，关机前强制刷盘并擦除远端 `rclone.conf`。
+- **P0 / P1 / P2 可靠性、同步与性能全面修复**：
+  - **P0**：验卡成功后部署前立即注册 `handle.runtime`（杜绝部署中点击关机漏释放 GPU 扣点）；远端 `llama-server` 改为优先下载 Linux CUDA 预编译包并通过包装脚本保留同目录 `.so` 动态库与 `--version` 校验；强制校验远端部署脚本退出码与 `8080/health`、`8188/system_stats` 就绪状态（失败自动释放显卡止损不再假在线）；原生 SSH-over-WebSocket 隧道补齐 HTTP `CONNECT` 与 SOCKS5 代理拨号支持。
+  - **P1**：彻底修复 ComfyUI `sync_outputs.sh` 的 `--min-age 3s` + `CUR_HASH` 竞态漏传与 `|| true` 假成功问题（仅哈希已稳定文件，校验 `rclone` 真实退出码并失败自动重试）；修复 Codex `/v1/responses` 在 `stream: true` 时返回空内容问题；增加在线监控与 CPU 搬运 SSH 连续 3 次失联自动断开检测；修复跨模式热重启互斥停旧引擎、补建端口转发与状态更新；移除 ComfyUI `extra_model_paths.yaml` 重复挂载改用纯智能分类软链；支持 HF 分片 GGUF（`*-00001-of-*.gguf`）自动整组拉取；补齐 Google Drive 目录分页、改根目录清旧 `outputs_folder_id` 与退出前权重上传提醒。
+  - **P2**：Google Drive 大模型拉取启用 `--fast-list --multi-thread-streams 4 --multi-thread-cutoff 64M` 单文件多线程提速并解析 `rclone --stats-one-line` 真实上传百分比；ComfyUI 安装自动过滤 `torch`/`torchvision`/`torchaudio` 避免重装；CPU 搬运探针合并为单 SSH 通道；WebSocket 转发泵改用 `BytesMut` 零拷贝缓冲；补齐流式 `/v1/chat/completions` 真实 `tokens/s` 与 `prompt_tokens` 统计。
 - **两段式 CPU 省点搬运 → 切 GPU 一键部署 API**：
   - 新增 `colab_api::assign_cpu_runtime`、`build_cpu_stage_model_script` 与 `stage_model_via_cpu` 命令：先连接低费率 Colab CPU 实例（≈0.07 点/时）下载 HF 大模型并上传至 Google Drive / GCS，实时回传磁盘与入盘进度，完成后自动关停 CPU 并刷新网盘缓存统计。
   - 控制台新增 **「☁ CPU 省点搬运到网盘」** 与 **「⚡ CPU入盘 → 切GPU部署」** 按钮（模型库卡片同步新增 **「☁ CPU入盘」**），支持搬完自动切 GPU 部署并分发 `http://127.0.0.1:18400/v1` 本地固定 API。

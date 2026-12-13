@@ -270,48 +270,66 @@ async fn list_child_entries(
     parent_id: &str,
 ) -> Result<Vec<DriveFileEntry>, GdriveError> {
     let q = format!("'{parent_id}' in parents and trashed = false");
-    let mut url = url::Url::parse(&format!("{GDRIVE_API_BASE}/files"))
-        .map_err(|e| GdriveError::Parse(e.to_string()))?;
-    url.query_pairs_mut()
-        .append_pair("q", &q)
-        .append_pair("fields", "files(id,name,size,mimeType)")
-        .append_pair("pageSize", "200");
-
-    let resp = client.get(url).bearer_auth(access_token).send().await?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await?;
-    if status != 200 {
-        return Err(GdriveError::Api(status, body));
-    }
-    let val: Value =
-        serde_json::from_str(&body).map_err(|e| GdriveError::Parse(e.to_string()))?;
     let mut out = Vec::new();
-    if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
-        for item in arr {
-            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let size = item
-                .get("size")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let is_folder = item
-                .get("mimeType")
-                .and_then(|v| v.as_str())
-                .map(|m| m == "application/vnd.google-apps.folder")
-                .unwrap_or(false);
-            out.push(DriveFileEntry {
-                id: id.to_string(),
-                name,
-                size,
-                is_folder,
-            });
+    let mut page_token: Option<String> = None;
+
+    for _ in 0..5 {
+        let mut url = url::Url::parse(&format!("{GDRIVE_API_BASE}/files"))
+            .map_err(|e| GdriveError::Parse(e.to_string()))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("q", &q)
+                .append_pair("fields", "nextPageToken,files(id,name,size,mimeType)")
+                .append_pair("pageSize", "200");
+            if let Some(ref tok) = page_token {
+                pairs.append_pair("pageToken", tok);
+            }
+        }
+
+        let resp = client.get(url).bearer_auth(access_token).send().await?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await?;
+        if status != 200 {
+            return Err(GdriveError::Api(status, body));
+        }
+        let val: Value =
+            serde_json::from_str(&body).map_err(|e| GdriveError::Parse(e.to_string()))?;
+        if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let size = item
+                    .get("size")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let is_folder = item
+                    .get("mimeType")
+                    .and_then(|v| v.as_str())
+                    .map(|m| m == "application/vnd.google-apps.folder")
+                    .unwrap_or(false);
+                out.push(DriveFileEntry {
+                    id: id.to_string(),
+                    name,
+                    size,
+                    is_folder,
+                });
+            }
+        }
+        page_token = val
+            .get("nextPageToken")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if page_token.is_none() {
+            break;
         }
     }
     Ok(out)

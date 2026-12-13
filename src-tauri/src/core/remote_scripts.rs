@@ -26,9 +26,10 @@ pub struct RemoteBootstrapParams<'a> {
 }
 
 /// Generates the remote Colab bootstrap script for LLM (`llama-server`) with:
-/// 1) Google Drive (`rclone`) or GCS HMAC (`s5cmd`) directory pull (supports single & sharded GGUF + mmproj)
-/// 2) HF Token fallback + immediate `llama-server` configuration & health check
-/// 3) Background async upload writing progress lines to `/tmp/gcs_upload.log`
+/// 1) CUDA-enabled `llama-server` release installation preserving shared `.so` libraries via wrapper
+/// 2) Google Drive (`rclone` multi-thread) or GCS HMAC (`s5cmd`) cache pull, or sharded-aware HF fallback
+/// 3) Mutual stop of ComfyUI to free VRAM + strict health-check fail-fast
+/// 4) Background upload with live `rclone` percentage parsing to `/tmp/gcs_upload.log`
 pub fn build_llm_bootstrap_script(params: &RemoteBootstrapParams<'_>) -> String {
     let model_id = shell_escape(&params.model.id);
     let hf_repo = shell_escape(&params.model.hf_repo);
@@ -104,6 +105,9 @@ export RCLONE_CONF="$WORKDIR/rclone.conf"
 mkdir -p "$WORKDIR/bin" "$MODEL_DIR"
 export PATH="$WORKDIR/bin:$PATH"
 
+# Free VRAM if ComfyUI was running previously on this GPU (cross-mode hot restart)
+pkill -f "ComfyUI/main.py" >/dev/null 2>&1 || true
+
 # 1. Prepare persistence binary (rclone for Google Drive or s5cmd for GCS)
 if [ "$GDRIVE_ENABLED" = "1" ]; then
   if ! command -v rclone >/dev/null 2>&1; then
@@ -122,34 +126,89 @@ if [ "$GCS_ENABLED" = "1" ] && ! command -v s5cmd >/dev/null 2>&1; then
   chmod +x "$WORKDIR/bin/s5cmd"
 fi
 
-# 2. Ensure llama-server (prebuilt CUDA release or local fallback)
-if ! command -v llama-server >/dev/null 2>&1; then
+# 2. Ensure CUDA-enabled llama-server with all sibling .so libraries preserved via wrapper
+if [ ! -x "$WORKDIR/bin/llama-server" ]; then
   pip -q install -U huggingface_hub hf_transfer >/dev/null 2>&1 || true
-  LLAMA_URL=$(curl -sS https://api.github.com/repos/ggml-org/llama.cpp/releases/latest \
-    | grep -oE 'https://[^"]+ubuntu-x64\.zip' | head -n1 || true)
-  if [ -n "$LLAMA_URL" ]; then
+  LLAMA_URL=$(python3 - <<'PY'
+import json, urllib.request
+req = urllib.request.Request(
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
+    headers={{"User-Agent": "ColabGPUDeck/0.1.0"}},
+)
+with urllib.request.urlopen(req, timeout=20) as resp:
+    assets = json.loads(resp.read().decode("utf-8")).get("assets", [])
+
+def score(name: str) -> int:
+    n = name.lower()
+    if not (n.endswith(".tar.gz") or n.endswith(".zip")):
+        return -1
+    if "arm64" in n or "aarch64" in n or "win-" in n or "macos" in n or "cudart-" in n:
+        return -1
+    if "ubuntu" not in n and "linux" not in n:
+        return -1
+    s = 10
+    if "x64" in n or "x86_64" in n:
+        s += 20
+    if "cuda" in n:
+        s += 100
+        if "cu12" in n or "cuda-12" in n or "cuda12" in n:
+            s += 30
+    if n.endswith(".tar.gz"):
+        s += 5
+    return s
+
+best = max(assets, key=lambda a: score(a.get("name", "")), default=None)
+if best and score(best.get("name", "")) > 0:
+    print(best["browser_download_url"])
+PY
+)
+  if [ -z "$LLAMA_URL" ]; then
+    echo "[部署] 错误：无法从 GitHub Releases 解析 llama-server 下载地址" >&2
+    exit 1
+  fi
+  echo "[部署] 正在安装 llama-server：$LLAMA_URL"
+  rm -rf "$WORKDIR/llama_bin" && mkdir -p "$WORKDIR/llama_bin"
+  if [[ "$LLAMA_URL" == *.tar.gz ]]; then
+    curl -sSL "$LLAMA_URL" -o "$WORKDIR/llama.tar.gz"
+    tar -xzf "$WORKDIR/llama.tar.gz" -C "$WORKDIR/llama_bin"
+    rm -f "$WORKDIR/llama.tar.gz"
+  else
     curl -sSL "$LLAMA_URL" -o "$WORKDIR/llama.zip"
     unzip -qo "$WORKDIR/llama.zip" -d "$WORKDIR/llama_bin"
-    find "$WORKDIR/llama_bin" -type f -name 'llama-server' -exec cp {{}} "$WORKDIR/bin/llama-server" \;
-    chmod +x "$WORKDIR/bin/llama-server" || true
+    rm -f "$WORKDIR/llama.zip"
   fi
+  LLAMA_BIN=$(find "$WORKDIR/llama_bin" -type f -name 'llama-server' | head -n1 || true)
+  if [ -z "$LLAMA_BIN" ]; then
+    echo "[部署] 错误：解压包中未找到 llama-server 可执行文件" >&2
+    exit 1
+  fi
+  chmod +x "$LLAMA_BIN"
+  LLAMA_DIR=$(dirname "$LLAMA_BIN")
+  cat > "$WORKDIR/bin/llama-server" <<WRAP_EOF
+#!/usr/bin/env bash
+export LD_LIBRARY_PATH="$LLAMA_DIR:\${{LD_LIBRARY_PATH:-}}"
+exec "$LLAMA_BIN" "\$@"
+WRAP_EOF
+  chmod +x "$WORKDIR/bin/llama-server"
 fi
 
-# 3. Fetch model weights (Google Drive directory-first, GCS, then HF fallback)
+"$WORKDIR/bin/llama-server" --version >/dev/null 2>&1 || {{
+  echo "[部署] 错误：llama-server 动态库校验失败" >&2
+  exit 1
+}}
+
+# 3. Fetch model weights (Google Drive multi-thread pull, GCS, then sharded-aware HF fallback)
 NEED_UPLOAD=0
 UPLOAD_TARGET=""
 GDRIVE_PREFIX="gdrive:$GDRIVE_ROOT/models/$MODEL_ID"
 GCS_PREFIX="s3://$GCS_BUCKET/$MODEL_ID"
 
-if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 4 "$GDRIVE_PREFIX" 2>/dev/null || true)" ]; then
-  echo "[Google Drive] 命中网盘模型目录，正在高速拉取权重到本地显卡环境..."
-  rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 4 --drive-chunk-size 128M "$GDRIVE_PREFIX" "$MODEL_DIR"
+if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_PREFIX" 2>/dev/null || true)" ]; then
+  echo "[Google Drive] 命中网盘模型目录，正在多线程高速拉取到本地显卡环境..."
+  rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 --transfers 4 --multi-thread-streams 4 --multi-thread-cutoff 64M --drive-chunk-size 128M "$GDRIVE_PREFIX" "$MODEL_DIR"
 elif [ "$GCS_ENABLED" = "1" ] && [ -n "$GGUF_FILE" ] && s5cmd ls "$GCS_PREFIX/$GGUF_FILE" >/dev/null 2>&1; then
   echo "[GCS] 命中秒装缓存，开始内网极速拉取..."
-  s5cmd cp "$GCS_PREFIX/$GGUF_FILE" "$MODEL_DIR/$GGUF_FILE"
-  if [ -n "$MMPROJ_FILE" ] && s5cmd ls "$GCS_PREFIX/$MMPROJ_FILE" >/dev/null 2>&1; then
-    s5cmd cp "$GCS_PREFIX/$MMPROJ_FILE" "$MODEL_DIR/$MMPROJ_FILE"
-  fi
+  s5cmd cp "$GCS_PREFIX/*" "$MODEL_DIR/"
 else
   case "$HF_REPO" in
     ""|gdrive://*)
@@ -158,15 +217,23 @@ else
       ;;
   esac
   echo "[HF] 云盘未命中，开始从 Hugging Face 下载模型权重..."
-  python3 - <<PY
-from huggingface_hub import hf_hub_download
-import os
+  pip -q install -U huggingface_hub hf_transfer >/dev/null 2>&1 || true
+  python3 - <<'PY'
+from huggingface_hub import hf_hub_download, snapshot_download
+import os, re
 token = os.environ.get("HF_TOKEN") or None
+repo = os.environ["HF_REPO"]
+model_dir = os.environ["MODEL_DIR"]
 gguf = os.environ.get("GGUF_FILE") or "model.Q8_0.gguf"
-hf_hub_download(repo_id=os.environ["HF_REPO"], filename=gguf, local_dir=os.environ["MODEL_DIR"], token=token)
+m = re.match(r"^(.*)-\d{{5}}-of-\d{{5}}\.gguf$", gguf, re.IGNORECASE)
+if m:
+    prefix = m.group(1)
+    snapshot_download(repo_id=repo, allow_patterns=[f"{{prefix}}-*-of-*.gguf"], local_dir=model_dir, token=token, max_workers=8)
+else:
+    hf_hub_download(repo_id=repo, filename=gguf, local_dir=model_dir, token=token)
 if os.environ.get("MMPROJ_FILE"):
     try:
-        hf_hub_download(repo_id=os.environ["HF_REPO"], filename=os.environ["MMPROJ_FILE"], local_dir=os.environ["MODEL_DIR"], token=token)
+        hf_hub_download(repo_id=repo, filename=os.environ["MMPROJ_FILE"], local_dir=model_dir, token=token)
     except Exception as e:
         print("mmproj skip:", e)
 PY
@@ -207,9 +274,9 @@ if [ "$ENABLE_VISION" = "1" ]; then
   fi
 fi
 
-# 5. Restart llama-server and wait until HTTP health check passes
+# 5. Restart llama-server and enforce HTTP health check (fail-fast if crashed)
 pkill -f "llama-server" >/dev/null 2>&1 || true
-nohup llama-server \
+nohup "$WORKDIR/bin/llama-server" \
   -m "$MAIN_GGUF" \
   $EXTRA_ARGS \
   --host 127.0.0.1 \
@@ -223,26 +290,39 @@ nohup llama-server \
   --alias "$MODEL_ID" \
   > /tmp/llama_server.log 2>&1 &
 
-for i in $(seq 1 30); do
+READY=0
+for i in $(seq 1 60); do
   if curl -sSf http://127.0.0.1:8080/health >/dev/null 2>&1; then
     echo "[部署] llama-server 已就绪：$(basename "$MAIN_GGUF")"
+    READY=1
     break
   fi
   sleep 1
 done
 
-# 6. Async background upload to Google Drive or GCS with machine-readable progress
+if [ "$READY" != "1" ]; then
+  echo "[部署] 错误：llama-server 在 60 秒内未能就绪，日志尾部：" >&2
+  tail -n 20 /tmp/llama_server.log >&2 || true
+  exit 1
+fi
+
+# 6. Async background upload with real live percentage parsing
 if [ "$NEED_UPLOAD" = "1" ]; then
   rm -f /tmp/gcs_upload.log
   (
     BASE_NAME=$(basename "$MAIN_GGUF")
-    echo "1/1|$BASE_NAME|15" > /tmp/gcs_upload.log
+    echo "1/1|$BASE_NAME|5" > /tmp/gcs_upload.log
     if [ "$UPLOAD_TARGET" = "gdrive" ]; then
-      rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 3 --drive-chunk-size 128M "$MODEL_DIR" "$GDRIVE_PREFIX" >/dev/null 2>&1
+      rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_PREFIX" 2>&1 \
+        | while IFS= read -r line; do
+            PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
+            if [ -n "$PCT" ]; then
+              echo "1/1|$BASE_NAME|$PCT" > /tmp/gcs_upload.log
+            fi
+          done
     else
-      s5cmd cp "$MODEL_DIR/*" "$GCS_PREFIX/" >/dev/null 2>&1
+      s5cmd cp "$MODEL_DIR/*" "$GCS_PREFIX/" >/dev/null 2>&1 || true
     fi
-    echo "1/1|$BASE_NAME|100" > /tmp/gcs_upload.log
     echo "DONE" > /tmp/gcs_upload.log
   ) </dev/null >/dev/null 2>&1 &
 fi
@@ -253,11 +333,10 @@ echo "BOOTSTRAP_LLM_READY"
 }
 
 /// Generates the remote Colab bootstrap script for ComfyUI (Image / Video models) with:
-/// 1) Google Drive (`rclone`) or GCS (`s5cmd`) model weight download & caching
-/// 2) Automatic installation of ComfyUI + ffmpeg video deps + `extra_model_paths.yaml` + smart symlink routing
-/// 3) Automatic restore of saved workflows (`comfy_user/`) on boot & HTTP readiness check
-/// 4) 15s change-detected incremental backup (`--min-age 3s`) of generated images/videos to Google Drive
-///    writing live status to `/tmp/gdrive_sync_status.log`, plus pre-shutdown forced flush.
+/// 1) Mutual stop of llama-server to free VRAM + fast pip install (skipping Colab's preinstalled PyTorch)
+/// 2) Google Drive (`rclone` multi-thread) or GCS (`s5cmd`) model pull & caching
+/// 3) Clean smart symlink routing (no duplicate extra_model_paths entries!) + strict 8188 readiness fail-fast
+/// 4) Race-free 15s change-detected incremental backup (tracks stable >=3s files only, checks rclone exit codes, retries on failure)
 pub fn build_comfy_bootstrap_script(params: &RemoteBootstrapParams<'_>) -> String {
     let model_id = shell_escape(&params.model.id);
     let hf_repo = shell_escape(&params.model.hf_repo);
@@ -320,6 +399,9 @@ export RCLONE_CONF="$WORKDIR/rclone.conf"
 mkdir -p "$WORKDIR/bin" "$WORKDIR/comfy_models"
 export PATH="$WORKDIR/bin:$PATH"
 
+# Free VRAM if llama-server was running previously on this GPU (cross-mode hot restart)
+pkill -f "llama-server" >/dev/null 2>&1 || true
+
 if [ "$GDRIVE_CACHE" = "1" ] || [ "$GDRIVE_SYNC_OUTPUTS" = "1" ]; then
   if ! command -v rclone >/dev/null 2>&1; then
     curl -sSL "https://downloads.rclone.org/rclone-current-linux-amd64.zip" -o "$WORKDIR/rclone.zip"
@@ -337,11 +419,12 @@ if [ "$GCS_ENABLED" = "1" ] && ! command -v s5cmd >/dev/null 2>&1; then
   chmod +x "$WORKDIR/bin/s5cmd"
 fi
 
-# 1. Install ComfyUI & video/image runtime dependencies
+# 1. Install ComfyUI & deps fast (skip reinstalling Colab's preinstalled CUDA PyTorch)
 COMFY_DIR="/content/ComfyUI"
 if [ ! -d "$COMFY_DIR" ]; then
   git clone --depth=1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
-  pip -q install -r "$COMFY_DIR/requirements.txt" huggingface_hub hf_transfer imageio-ffmpeg >/dev/null 2>&1 || true
+  grep -ivE '^(torch|torchvision|torchaudio)([=<>!~ ]|$)' "$COMFY_DIR/requirements.txt" > "$WORKDIR/comfy_reqs_notorch.txt" || true
+  pip -q install -r "$WORKDIR/comfy_reqs_notorch.txt" huggingface_hub hf_transfer imageio-ffmpeg >/dev/null 2>&1 || true
 fi
 
 export MODEL_DIR="$WORKDIR/comfy_models/$MODEL_ID"
@@ -350,7 +433,7 @@ mkdir -p "$MODEL_DIR" "$COMFY_DIR/output" "$COMFY_DIR/user"
 # 2. Restore saved ComfyUI workflows from Google Drive (if enabled)
 if [ "$GDRIVE_SYNC_OUTPUTS" = "1" ]; then
   echo "[Google Drive] 正在恢复历史 ComfyUI 工作流..."
-  rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 "gdrive:$GDRIVE_ROOT/comfy_user" "$COMFY_DIR/user" >/dev/null 2>&1 || true
+  rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 "gdrive:$GDRIVE_ROOT/comfy_user" "$COMFY_DIR/user" >/dev/null 2>&1 || true
 fi
 
 # 3. Download model weights from Google Drive / GCS cache, or HF fallback
@@ -359,9 +442,9 @@ UPLOAD_TARGET=""
 GDRIVE_MODEL_PREFIX="gdrive:$GDRIVE_ROOT/comfy_models/$MODEL_ID"
 GCS_MODEL_PREFIX="s3://$GCS_BUCKET/comfy_models/$MODEL_ID"
 
-if [ "$GDRIVE_CACHE" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 4 "$GDRIVE_MODEL_PREFIX" 2>/dev/null || true)" ]; then
-  echo "[Google Drive] 命中 ComfyUI 模型目录，正在高速下载到显卡环境..."
-  rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 4 --drive-chunk-size 128M "$GDRIVE_MODEL_PREFIX" "$MODEL_DIR"
+if [ "$GDRIVE_CACHE" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_MODEL_PREFIX" 2>/dev/null || true)" ]; then
+  echo "[Google Drive] 命中 ComfyUI 模型目录，正在多线程高速下载到显卡环境..."
+  rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 --transfers 4 --multi-thread-streams 4 --multi-thread-cutoff 64M --drive-chunk-size 128M "$GDRIVE_MODEL_PREFIX" "$MODEL_DIR"
 elif [ "$GCS_ENABLED" = "1" ] && s5cmd ls "$GCS_MODEL_PREFIX/*" >/dev/null 2>&1; then
   echo "[GCS] 命中 ComfyUI 模型缓存，开始内网拉取..."
   s5cmd cp "$GCS_MODEL_PREFIX/*" "$MODEL_DIR/"
@@ -373,7 +456,7 @@ else
       ;;
   esac
   echo "[HF] 首次下载 ComfyUI 模型权重..."
-  python3 - <<PY
+  python3 - <<'PY'
 from huggingface_hub import snapshot_download
 import os
 snapshot_download(
@@ -392,44 +475,9 @@ PY
   fi
 fi
 
-# 4. Configure ComfyUI extra_model_paths.yaml and route weight files into standard ComfyUI categories
-cat > "$COMFY_DIR/extra_model_paths.yaml" <<YAML_EOF
-colab_gpu_deck:
-  base_path: $MODEL_DIR
-  checkpoints: |
-    .
-    checkpoints
-  diffusion_models: |
-    .
-    diffusion_models
-    unet
-  unet: |
-    .
-    unet
-    diffusion_models
-  text_encoders: |
-    .
-    text_encoders
-    clip
-  clip: |
-    .
-    clip
-    text_encoders
-  vae: |
-    .
-    vae
-  loras: |
-    .
-    loras
-  clip_vision: |
-    .
-    clip_vision
-  controlnet: |
-    .
-    controlnet
-YAML_EOF
-
-python3 - <<PY
+# 4. Route weights cleanly via symlinks only (removes extra_model_paths.yaml to prevent duplicate dropdown entries)
+rm -f "$COMFY_DIR/extra_model_paths.yaml"
+python3 - <<'PY'
 import os
 from pathlib import Path
 
@@ -442,8 +490,11 @@ def link_file(src: Path, category: str):
     dst_dir = comfy_models / category
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst = dst_dir / src.name
-    if dst.exists() or dst.is_symlink():
-        return
+    if dst.is_symlink() or dst.exists():
+        try:
+            dst.unlink()
+        except OSError:
+            return
     try:
         dst.symlink_to(src)
     except OSError:
@@ -469,42 +520,57 @@ for p in model_dir.rglob("*"):
     elif any(k in name for k in ("t5xxl", "umt5", "clip_l", "clip_g", "text_encoder", "qwen_2.5")):
         link_file(p, "text_encoders")
         link_file(p, "clip")
+    elif any(k in name for k in ("unet", "dit", "transformer", "flux", "wan", "hunyuan", "ltx", "minimax")):
+        link_file(p, "diffusion_models")
     else:
         link_file(p, "checkpoints")
-        link_file(p, "diffusion_models")
     linked += 1
-print(f"[配置] 已自动挂载 {{linked}} 个权重文件到 ComfyUI 目录")
+print(f"[配置] 已自动挂载 {{linked}} 个权重文件到 ComfyUI 分类目录")
 PY
 
-# 5. Start ComfyUI and wait until HTTP server is ready
+# 5. Start ComfyUI and enforce HTTP readiness (fail-fast if crashed)
 pkill -f "ComfyUI/main.py" >/dev/null 2>&1 || true
 nohup python3 "$COMFY_DIR/main.py" --listen 127.0.0.1 --port 8188 > /tmp/comfyui.log 2>&1 &
 
-for i in $(seq 1 45); do
+READY=0
+for i in $(seq 1 60); do
   if curl -sSf http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then
     echo "[部署] ComfyUI 已就绪（端口 8188）"
+    READY=1
     break
   fi
   sleep 1
 done
 
-# 6. Async background upload of newly downloaded model weights
+if [ "$READY" != "1" ]; then
+  echo "[部署] 错误：ComfyUI 在 60 秒内未能就绪，日志尾部：" >&2
+  tail -n 20 /tmp/comfyui.log >&2 || true
+  exit 1
+fi
+
+# 6. Async background upload of newly downloaded model weights with live percentage parsing
 if [ "$NEED_UPLOAD" = "1" ]; then
   rm -f /tmp/gcs_upload.log
   (
-    echo "1/1|$MODEL_ID|15" > /tmp/gcs_upload.log
+    echo "1/1|$MODEL_ID|5" > /tmp/gcs_upload.log
     if [ "$UPLOAD_TARGET" = "gdrive" ]; then
-      rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 3 --drive-chunk-size 128M "$MODEL_DIR" "$GDRIVE_MODEL_PREFIX" >/dev/null 2>&1
+      rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_MODEL_PREFIX" 2>&1 \
+        | while IFS= read -r line; do
+            PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
+            if [ -n "$PCT" ]; then
+              echo "1/1|$MODEL_ID|$PCT" > /tmp/gcs_upload.log
+            fi
+          done
     else
-      s5cmd cp "$MODEL_DIR/*" "$GCS_MODEL_PREFIX/" >/dev/null 2>&1
+      s5cmd cp "$MODEL_DIR/*" "$GCS_MODEL_PREFIX/" >/dev/null 2>&1 || true
     fi
-    echo "1/1|$MODEL_ID|100" > /tmp/gcs_upload.log
     echo "DONE" > /tmp/gcs_upload.log
   ) </dev/null >/dev/null 2>&1 &
 fi
 
-# 7. Setup 15s change-detected incremental backup for generated images/videos & workflows
-#    Uses --min-age 3s on periodic runs to avoid uploading half-written videos; --force flushes everything on shutdown.
+# 7. Race-free 15s change-detected incremental backup for generated images/videos & workflows:
+#    - Only hashes stable files (>=3s old) on periodic runs, so files currently being written are NEVER skipped forever
+#    - Checks rclone exit status before advancing STATE_FILE, guaranteeing automatic retry on transient Drive errors
 if [ "$GDRIVE_SYNC_OUTPUTS" = "1" ]; then
   cat > "$WORKDIR/sync_outputs.sh" <<SYNC_EOF
 #!/usr/bin/env bash
@@ -513,27 +579,80 @@ export PATH="/content/colab_deck/bin:\$PATH"
 STATE_FILE="/tmp/colab_deck_sync.sha"
 STATUS_FILE="/tmp/gdrive_sync_status.log"
 FORCE_MODE="\${{1:-}}"
-CUR_HASH=\$(find /content/ComfyUI/output /content/ComfyUI/user -type f -printf '%T@ %s %p\n' 2>/dev/null | sort | sha256sum | awk '{{print \$1}}')
+
+SCAN_INFO=\$(python3 - "\$FORCE_MODE" <<'PY'
+import hashlib, os, sys, time
+force = sys.argv[1] == "--force"
+now = time.time()
+stable_lines = []
+has_fresh = False
+out_count = 0
+latest_mtime = -1.0
+latest_name = "暂无作品"
+
+for root_dir, is_out in [("/content/ComfyUI/output", True), ("/content/ComfyUI/user", False)]:
+    if not os.path.isdir(root_dir):
+        continue
+    for dp, _, fns in os.walk(root_dir):
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            if is_out:
+                out_count += 1
+                if st.st_mtime > latest_mtime:
+                    latest_mtime = st.st_mtime
+                    latest_name = fn
+            if not force and (now - st.st_mtime) < 3.0:
+                has_fresh = True
+            else:
+                stable_lines.append(f"{{st.st_mtime:.3f}}|{{st.st_size}}|{{fp}}")
+
+stable_lines.sort()
+h = hashlib.sha256("\n".join(stable_lines).encode("utf-8")).hexdigest()
+print(f"{{h}}|{{1 if has_fresh else 0}}|{{out_count}}|{{latest_name}}")
+PY
+)
+
+CUR_HASH=\$(printf '%s' "\$SCAN_INFO" | cut -d'|' -f1)
+HAS_FRESH=\$(printf '%s' "\$SCAN_INFO" | cut -d'|' -f2)
+OUT_COUNT=\$(printf '%s' "\$SCAN_INFO" | cut -d'|' -f3)
+LATEST_NAME=\$(printf '%s' "\$SCAN_INFO" | cut -d'|' -f4-)
 PREV_HASH=\$(cat "\$STATE_FILE" 2>/dev/null || true)
+
 if [ "\$CUR_HASH" = "\$PREV_HASH" ] && [ "\$FORCE_MODE" != "--force" ]; then
   exit 0
 fi
+
 AGE_ARG="--min-age 3s"
 if [ "\$FORCE_MODE" = "--force" ]; then
   AGE_ARG=""
 fi
+
+SYNC_OK=1
 if [ -d "/content/ComfyUI/output" ]; then
-  rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 4 --tpslimit-burst 8 --transfers 3 \$AGE_ARG "/content/ComfyUI/output" "gdrive:$GDRIVE_ROOT/comfy_outputs" >/dev/null 2>&1 || true
+  if ! rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 6 --tpslimit-burst 12 --transfers 3 \$AGE_ARG "/content/ComfyUI/output" "gdrive:$GDRIVE_ROOT/comfy_outputs" >/dev/null 2>&1; then
+    SYNC_OK=0
+  fi
 fi
 if [ -d "/content/ComfyUI/user" ]; then
-  rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 4 --tpslimit-burst 8 --update --transfers 3 "/content/ComfyUI/user" "gdrive:$GDRIVE_ROOT/comfy_user" >/dev/null 2>&1 || true
+  if ! rclone copy --config "/content/colab_deck/rclone.conf" --tpslimit 6 --tpslimit-burst 12 --update --transfers 3 "/content/ComfyUI/user" "gdrive:$GDRIVE_ROOT/comfy_user" >/dev/null 2>&1; then
+    SYNC_OK=0
+  fi
 fi
-OUT_COUNT=\$(find /content/ComfyUI/output -type f 2>/dev/null | wc -l | tr -d ' ')
-LATEST_PATH=\$(find /content/ComfyUI/output -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2- || true)
-LATEST_NAME=\$(basename "\${{LATEST_PATH:-暂无作品}}")
+
 NOW_HM=\$(date +%H:%M:%S)
-printf '%s|%s|%s\n' "\$OUT_COUNT" "\$LATEST_NAME" "\$NOW_HM" > "\$STATUS_FILE"
-printf '%s' "\$CUR_HASH" > "\$STATE_FILE"
+if [ "\$SYNC_OK" = "1" ]; then
+  printf '%s|%s|%s\n' "\$OUT_COUNT" "\$LATEST_NAME" "\$NOW_HM" > "\$STATUS_FILE"
+  if [ "\$HAS_FRESH" = "0" ] || [ "\$FORCE_MODE" = "--force" ]; then
+    printf '%s' "\$CUR_HASH" > "\$STATE_FILE"
+  fi
+else
+  printf '%s|%s|%s\n' "\$OUT_COUNT" "上传失败(将自动重试)" "\$NOW_HM" > "\$STATUS_FILE"
+  exit 1
+fi
 SYNC_EOF
   chmod +x "$WORKDIR/sync_outputs.sh"
   pkill -f "colab_deck_sync_loop" >/dev/null 2>&1 || true
@@ -548,19 +667,19 @@ echo "BOOTSTRAP_COMFY_READY"
 /// Telemetry probe command executed over the persistent SSH session every 5 seconds.
 pub const TELEMETRY_PROBE_CMD: &str = r#"nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || echo 'UNKNOWN,0,0,0,0,0'; echo '---MEM---'; free -m | awk '/Mem:/ {print $3","$2}'; echo '---DISK---'; df -BG / | awk 'NR==2 {gsub("G",""); print $3","$2}'; echo '---GCS---'; cat /tmp/gcs_upload.log 2>/dev/null || echo 'NONE'; echo '---SYNC---'; cat /tmp/gdrive_sync_status.log 2>/dev/null || echo 'NONE'"#;
 
+/// Combined single-channel probe for CPU staging worker (replaces 2 separate SSH channels per 5s tick).
+pub const CPU_TELEMETRY_AND_STATUS_CMD: &str = r#"echo 'CPU,0,0,0,0,0'; echo '---MEM---'; free -m | awk '/Mem:/ {print $3","$2}'; echo '---DISK---'; df -BG / | awk 'NR==2 {gsub("G",""); print $3","$2}'; echo '---GCS---'; cat /tmp/gcs_upload.log 2>/dev/null || echo 'NONE'; echo '---SYNC---'; echo 'NONE'; echo '---CPUSTAGE---'; cat /tmp/cpu_stage.status 2>/dev/null || echo 'RUNNING'; echo '---LOG---'; tail -n 3 /tmp/cpu_stage.log 2>/dev/null || true"#;
+
 /// Flushes any pending ComfyUI outputs & workflows to Google Drive and wipes remote rclone.conf before unassigning the VM.
 pub const FLUSH_SYNC_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh ]; then /content/colab_deck/sync_outputs.sh --force && rm -f /content/colab_deck/rclone.conf && echo "SYNC_FLUSH_OK"; else rm -f /content/colab_deck/rclone.conf; echo "NO_SYNC_SCRIPT"; fi"#;
 
 /// Triggers an immediate forced sync of ComfyUI outputs & workflows without deleting rclone.conf (used while online).
 pub const MANUAL_SYNC_NOW_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh ]; then /content/colab_deck/sync_outputs.sh --force && cat /tmp/gdrive_sync_status.log 2>/dev/null || echo "SYNC_NOW_OK"; else echo "NO_SYNC_SCRIPT"; fi"#;
 
-/// Polls the background CPU staging job status and latest log line.
-pub const CPU_STAGE_STATUS_CMD: &str = r#"cat /tmp/cpu_stage.status 2>/dev/null || echo 'RUNNING'; echo '---LOG---'; tail -n 3 /tmp/cpu_stage.log 2>/dev/null || true"#;
-
 /// Generates a background script launched on a low-cost Colab CPU VM that:
 /// 1) Checks free disk space & whether the model is already cached in Google Drive / GCS
-/// 2) Downloads weights from Hugging Face via `hf_transfer`
-/// 3) Uploads them into Google Drive (`rclone`) or GCS (`s5cmd`), updating `/tmp/gcs_upload.log`
+/// 2) Downloads weights from Hugging Face via `hf_transfer` (supports sharded GGUF)
+/// 3) Uploads them into Google Drive (`rclone` with live % progress) or GCS (`s5cmd`)
 /// 4) Wipes `rclone.conf` and writes `DONE` / `ALREADY_CACHED` / `FAILED:<reason>` to `/tmp/cpu_stage.status`
 pub fn build_cpu_stage_model_script(params: &RemoteBootstrapParams<'_>) -> String {
     let model_id = shell_escape(&params.model.id);
@@ -655,7 +774,6 @@ export PATH="$WORKDIR/bin:$PATH"
 
 if [ "$GDRIVE_ENABLED" != "1" ] && [ "$GCS_ENABLED" != "1" ]; then
   echo "未配置 Google Drive 或 GCS 仓库，无法执行 CPU 搬运" >&2
-  echo "FAILED:未配置云盘仓库" > /tmp/cpu_stage.status
   exit 1
 fi
 
@@ -684,7 +802,7 @@ else
 fi
 
 # 2. Skip if already cached in cloud storage
-if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 4 "$GDRIVE_DEST" 2>/dev/null || true)" ]; then
+if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_DEST" 2>/dev/null || true)" ]; then
   echo "[CPU 搬运] 云盘中已存在 $GDRIVE_DEST，无需重复下载"
   echo "DONE" > /tmp/gcs_upload.log
   echo "ALREADY_CACHED" > /tmp/cpu_stage.status
@@ -700,16 +818,16 @@ fi
 # 3. Check free disk space on CPU VM before downloading
 FREE_GB=$(df -BG /content | awk 'NR==2 {{gsub("G",""); print $4}}')
 if [ "${{FREE_GB:-0}}" -lt "$EST_SIZE_GB" ]; then
-  echo "[CPU 搬运] 警告：CPU 临时盘可用空间约 ${{FREE_GB}}GB，小于模型预估 ${{EST_SIZE_GB}}GB，仍尝试继续或请改用更小量化"
+  echo "[CPU 搬运] 警告：CPU 临时盘可用空间约 ${{FREE_GB}}GB，小于模型预估 ${{EST_SIZE_GB}}GB"
 fi
 
-# 4. Download weights from Hugging Face via hf_transfer
+# 4. Download weights from Hugging Face via hf_transfer (handles sharded GGUF)
 echo "1/2|$MODEL_ID (CPU高速下载中)|20" > /tmp/gcs_upload.log
 pip -q install -U huggingface_hub hf_transfer >/dev/null 2>&1 || true
 
-python3 - <<PY
+python3 - <<'PY'
 from huggingface_hub import hf_hub_download, snapshot_download
-import os
+import os, re
 
 token = os.environ.get("HF_TOKEN") or None
 repo = os.environ["HF_REPO"]
@@ -717,8 +835,14 @@ stage_dir = os.environ["STAGE_DIR"]
 
 if os.environ["IS_LLM"] == "1":
     gguf = os.environ.get("GGUF_FILE") or "model.Q8_0.gguf"
-    print(f"[CPU 搬运] 正在下载 {{repo}} / {{gguf}} ...")
-    hf_hub_download(repo_id=repo, filename=gguf, local_dir=stage_dir, token=token)
+    m = re.match(r"^(.*)-\d{{5}}-of-\d{{5}}\.gguf$", gguf, re.IGNORECASE)
+    if m:
+        prefix = m.group(1)
+        print(f"[CPU 搬运] 正在下载分片 GGUF: {{repo}} / {{prefix}}-*-of-*.gguf ...")
+        snapshot_download(repo_id=repo, allow_patterns=[f"{{prefix}}-*-of-*.gguf"], local_dir=stage_dir, token=token, max_workers=8)
+    else:
+        print(f"[CPU 搬运] 正在下载 {{repo}} / {{gguf}} ...")
+        hf_hub_download(repo_id=repo, filename=gguf, local_dir=stage_dir, token=token)
     if os.environ.get("MMPROJ_FILE"):
         try:
             hf_hub_download(repo_id=repo, filename=os.environ["MMPROJ_FILE"], local_dir=stage_dir, token=token)
@@ -729,11 +853,18 @@ else:
     snapshot_download(repo_id=repo, local_dir=stage_dir, token=token, max_workers=8)
 PY
 
-# 5. Upload staged weights to Google Drive or GCS
-echo "2/2|$MODEL_ID (CPU上传云盘中)|65" > /tmp/gcs_upload.log
+# 5. Upload staged weights to Google Drive (with real live percentage) or GCS
+echo "2/2|$MODEL_ID (CPU上传云盘中)|50" > /tmp/gcs_upload.log
 if [ "$GDRIVE_ENABLED" = "1" ]; then
   echo "[CPU 搬运] 开始通过 Google 内网上传到 $GDRIVE_DEST ..."
-  rclone copy --config "$RCLONE_CONF" --tpslimit 4 --tpslimit-burst 8 --transfers 3 --drive-chunk-size 128M "$STAGE_DIR" "$GDRIVE_DEST"
+  set -o pipefail
+  rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$STAGE_DIR" "$GDRIVE_DEST" 2>&1 \
+    | while IFS= read -r line; do
+        PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
+        if [ -n "$PCT" ]; then
+          echo "2/2|$MODEL_ID (上传中)|$PCT" > /tmp/gcs_upload.log
+        fi
+      done
 else
   echo "[CPU 搬运] 开始上传到 $GCS_DEST ..."
   s5cmd cp "$STAGE_DIR/*" "$GCS_DEST/"
@@ -783,6 +914,7 @@ mod tests {
         assert!(script.contains("GDRIVE_ENABLED=0"));
         assert!(script.contains("colab-models-4d6feb0d"));
         assert!(script.contains("--mmproj"));
+        assert!(script.contains("LD_LIBRARY_PATH"));
         assert!(script.contains("-c \"$CTX_SIZE\""));
         assert!(script.contains("524288"));
     }
@@ -818,7 +950,7 @@ mod tests {
         assert!(script.contains("GDRIVE_ENABLED=1"));
         assert!(script.contains("GCS_ENABLED=0"));
         assert!(script.contains("MyColabCache"));
-        assert!(script.contains("rclone copy --config \"$RCLONE_CONF\" --tpslimit 4"));
+        assert!(script.contains("--multi-thread-streams 4"));
         assert!(script.contains("-00001-of-*.gguf"));
         assert!(script.contains("http://127.0.0.1:8080/health"));
     }
@@ -853,12 +985,13 @@ mod tests {
         });
         assert!(script.contains("GDRIVE_CACHE=1"));
         assert!(script.contains("GDRIVE_SYNC_OUTPUTS=1"));
-        assert!(script.contains("extra_model_paths.yaml"));
+        assert!(script.contains("comfy_reqs_notorch.txt"));
+        assert!(script.contains("rm -f \"$COMFY_DIR/extra_model_paths.yaml\""));
         assert!(script.contains("comfy_models"));
         assert!(script.contains("comfy_outputs"));
         assert!(script.contains("comfy_user"));
         assert!(script.contains("sync_outputs.sh"));
-        assert!(script.contains("--tpslimit 4"));
+        assert!(script.contains("SYNC_OK=1"));
         assert!(script.contains("--min-age 3s"));
         assert!(script.contains("gdrive_sync_status.log"));
         assert!(FLUSH_SYNC_CMD.contains("rm -f /content/colab_deck/rclone.conf"));
@@ -894,8 +1027,9 @@ mod tests {
         });
         assert!(script.contains("run_cpu_stage.sh"));
         assert!(script.contains("GDRIVE_ENABLED=1"));
-        assert!(script.contains("rclone copy --config \"$RCLONE_CONF\" --tpslimit 4"));
+        assert!(script.contains("--stats-one-line"));
         assert!(script.contains("/tmp/cpu_stage.status"));
         assert!(script.contains("rm -f /content/colab_deck/rclone.conf"));
+        assert!(CPU_TELEMETRY_AND_STATUS_CMD.contains("---CPUSTAGE---"));
     }
 }

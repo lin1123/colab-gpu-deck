@@ -6,6 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -254,6 +255,69 @@ async fn handle_models(
     .into_response()
 }
 
+pub fn extract_usage_from_sse_chunk(chunk: &[u8]) -> Option<(Option<u64>, Option<u64>)> {
+    let text = std::str::from_utf8(chunk).ok()?;
+    if !text.contains("\"usage\"") {
+        return None;
+    }
+    let mut found = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(payload) {
+            let prompt = val.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64());
+            let completion = val
+                .pointer("/usage/completion_tokens")
+                .and_then(|v| v.as_u64());
+            if prompt.is_some() || completion.is_some() {
+                found = Some((prompt, completion));
+            }
+        }
+    }
+    found
+}
+
+pub fn format_responses_sse(resp_obj: &Value, output_text: &str) -> String {
+    let resp_id = resp_obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("resp_local");
+    let created = json!({
+        "type": "response.created",
+        "response": {
+            "id": resp_id,
+            "object": "response",
+            "status": "in_progress",
+            "model": resp_obj.get("model").cloned().unwrap_or(json!("")),
+        }
+    });
+    let delta = json!({
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": output_text,
+    });
+    let done = json!({
+        "type": "response.output_text.done",
+        "output_index": 0,
+        "content_index": 0,
+        "text": output_text,
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "response": resp_obj,
+    });
+    format!(
+        "event: response.created\ndata: {created}\n\nevent: response.output_text.delta\ndata: {delta}\n\nevent: response.output_text.done\ndata: {done}\n\nevent: response.completed\ndata: {completed}\n\n"
+    )
+}
+
 async fn handle_chat_completions(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -280,7 +344,13 @@ async fn handle_chat_completions(
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let normalized = normalize_chat_payload(payload, &cfg.model_id);
+    let mut normalized = normalize_chat_payload(payload, &cfg.model_id);
+    if is_stream {
+        if let Some(obj) = normalized.as_object_mut() {
+            obj.entry("stream_options".to_string())
+                .or_insert_with(|| json!({"include_usage": true}));
+        }
+    }
     let url = format!("{}/v1/chat/completions", upstream.trim_end_matches('/'));
     let started = Instant::now();
 
@@ -304,7 +374,26 @@ async fn handle_chat_completions(
 
     if is_stream {
         state.record_metrics(elapsed_ms, None, None);
-        let body = Body::from_stream(upstream_resp.bytes_stream());
+        let state_for_stream = Arc::clone(&state);
+        let stream = upstream_resp.bytes_stream().map(move |chunk| {
+            if let Ok(ref bytes) = chunk {
+                if let Some((prompt_tokens, completion_tokens)) =
+                    extract_usage_from_sse_chunk(bytes)
+                {
+                    let total_secs = started.elapsed().as_secs_f64();
+                    let tps = completion_tokens.and_then(|c| {
+                        if total_secs > 0.01 && c > 0 {
+                            Some(((c as f64 / total_secs) * 10.0).round() / 10.0)
+                        } else {
+                            None
+                        }
+                    });
+                    state_for_stream.record_metrics(elapsed_ms, tps, prompt_tokens);
+                }
+            }
+            chunk
+        });
+        let body = Body::from_stream(stream);
         return Response::builder()
             .status(status)
             .header("content-type", "text/event-stream")
@@ -357,7 +446,13 @@ async fn handle_responses(
             .into_response();
     };
 
-    let chat_payload = translate_responses_to_chat(&payload, &cfg.model_id);
+    let want_stream = payload
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut chat_payload = translate_responses_to_chat(&payload, &cfg.model_id);
+    // Always fetch JSON from upstream chat/completions, then adapt to SSE if the caller requested stream=true.
+    chat_payload["stream"] = json!(false);
     let url = format!("{}/v1/chat/completions", upstream.trim_end_matches('/'));
     let started = Instant::now();
 
@@ -376,16 +471,28 @@ async fn handle_responses(
     let body_text = resp.text().await.unwrap_or_default();
     let parsed: Value = serde_json::from_str(&body_text).unwrap_or_else(|_| json!({}));
     let prompt_tokens = parsed.pointer("/usage/prompt_tokens").and_then(|v| v.as_u64());
+    let completion_tokens = parsed
+        .pointer("/usage/completion_tokens")
+        .and_then(|v| v.as_u64());
+    let tps = completion_tokens.and_then(|c| {
+        let secs = started.elapsed().as_secs_f64();
+        if secs > 0.01 && c > 0 {
+            Some(((c as f64 / secs) * 10.0).round() / 10.0)
+        } else {
+            None
+        }
+    });
     let output_text = parsed
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    state.record_metrics(elapsed_ms, None, prompt_tokens);
+    state.record_metrics(elapsed_ms, tps, prompt_tokens);
 
-    Json(json!({
+    let resp_obj = json!({
         "id": format!("resp_{}", uuid::Uuid::new_v4().simple()),
         "object": "response",
+        "status": "completed",
         "model": cfg.model_id,
         "output": [{
             "type": "message",
@@ -394,10 +501,21 @@ async fn handle_responses(
         }],
         "usage": {
             "input_tokens": prompt_tokens.unwrap_or(0),
-            "output_tokens": parsed.pointer("/usage/completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
+            "output_tokens": completion_tokens.unwrap_or(0)
         }
-    }))
-    .into_response()
+    });
+
+    if want_stream {
+        let sse = format_responses_sse(&resp_obj, &output_text);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .body(Body::from(sse))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    Json(resp_obj).into_response()
 }
 
 pub async fn run_speed_test(state: &Arc<GatewayState>, port: u16) -> SpeedTestResult {
@@ -518,5 +636,19 @@ mod tests {
         assert_eq!(chat["model"], "qwen4-35b-a3b-uncensored");
         assert_eq!(chat["reasoning_budget"], 24576);
         assert_eq!(chat["messages"][0]["content"], "Fix main.rs");
+    }
+
+    #[test]
+    fn extracts_usage_from_sse_chunk_and_formats_responses_sse() {
+        let chunk = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":18}}\n\ndata: [DONE]\n\n";
+        assert_eq!(
+            extract_usage_from_sse_chunk(chunk),
+            Some((Some(42), Some(18)))
+        );
+        let obj = json!({"id": "resp_1", "model": "test"});
+        let sse = format_responses_sse(&obj, "hello");
+        assert!(sse.contains("event: response.output_text.delta"));
+        assert!(sse.contains("\"delta\":\"hello\""));
+        assert!(sse.contains("event: response.completed"));
     }
 }

@@ -146,6 +146,7 @@ function setupTopNav() {
       store.telemetry?.phase === "online" ||
       store.telemetry?.phase === "polling_gpu" ||
       store.telemetry?.phase === "deploying_model";
+    const uploading = Boolean(store.telemetry?.gcsUpload?.active);
     const activeMachines = (store.config?.accounts || []).reduce(
       (sum, a) => sum + (a.activeMachines || 0),
       0
@@ -155,6 +156,11 @@ function setupTopNav() {
       `
       <div class="card-title">退出 Colab GPU Deck</div>
       <div class="card-sub mt-6">
+        ${
+          uploading
+            ? `<div style="color:#fbbf24;margin-bottom:6px">⚠ 后台正在上传大模型权重到云盘（${store.telemetry.gcsUpload.percent}%），立即关机将中断本次入盘上传！</div>`
+            : ""
+        }
         ${
           online || activeMachines > 0
             ? `检测到当前仍有活跃任务或 ${activeMachines} 台计费中机器，是否一并关机停止扣点？`
