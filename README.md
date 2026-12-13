@@ -28,7 +28,10 @@
 - **严格分卡与反盲盒机制**：写代码 / 视频任务默认只保留 80GB/96GB 旗舰大卡（`G4 → A100 → H100`），通过 `nvidia-smi` 实测显存自动拒收 24GB L4 与 40GB A100 盲盒；画图任务默认锁定高性价比 24GB L4。
 - **温和巡逻防风控**：支持自定义巡逻间隔（默认 90 秒带随机抖动），遇到 HTTP `429` / `503` 自动执行指数退避。
 - **双云端持久化仓库（免费 Google Drive 优先 / GCS 可选）**：
-  - **Google Drive 大网盘模式（推荐 · \$0 额外费用）**：采用最小权限 `drive.file`（仅访问本应用创建的目录，不接触个人其他网盘文件），通过 `rclone`（内置 `--tpslimit 4` 限速）绑定 1 个大容量 Google Drive 账号，多账号共享 **LLM + ComfyUI 模型权重**；ComfyUI 生成作品（`output/`）与工作流（`user/`）支持**每 60 秒变更检测增量备份（无改动零请求）+ 关机前强制同步并擦除远端临时凭证**。
+  - **Google Drive 大网盘闭环（推荐 · \$0 额外费用）**：
+    - 支持两种权限模式：`完整读写 (drive)`（直接读取你手动上传到网盘的权重目录）与 `最小权限 (drive.file)`（仅访问本软件自动创建的目录）；模型库支持 **「☁ 扫云盘」一键发现并收录网盘权重**。
+    - 连接显卡后自动通过 `rclone`（`--tpslimit 4`）将权重拉取至 Colab 本地盘并完成安装配置：LLM 自动识别单文件/分片 GGUF（`*-00001-of-*.gguf`）及 `mmproj` 并做 `8080/health` 校验；ComfyUI 自动安装 `imageio-ffmpeg`、生成 `extra_model_paths.yaml` 与智能符号链接归位（`checkpoints` / `diffusion_models` / `vae` / `text_encoders` / `loras` / `clip_vision`）并做 `8188` 就绪校验。
+    - 生成图片或视频时，后台每 **15 秒**做本地零请求变更检测，发现新成品后以 `--min-age 3s`（防上传半截文件）自动增量上传回 `ColabGPUDeck/comfy_outputs/`，控制台实时展示已上传作品数与最新文件名，支持一键「立即同步」与「打开云盘作品」，关机前强制刷盘并擦除远端凭证。
   - **GCS HMAC 内网秒装仓库（付费可选）**：原生实现 AWS S3 SigV4 签名直连 Google Cloud Storage XML API，远端通过 `s5cmd` 同区约 30 秒秒装缓存权重。
 - **网络代理与推理参数**：支持系统代理 / 手动 HTTP & SOCKS5 / 直连三种模式；支持最高 512K 独享上下文、`q8_0` KV Cache 量化、Flash Attention 及多模态看图开关。
 

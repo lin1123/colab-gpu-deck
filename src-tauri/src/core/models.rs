@@ -117,17 +117,26 @@ impl Default for GcsConfig {
     }
 }
 
+fn default_gdrive_scope_mode() -> String {
+    "drive_file".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleDriveConfig {
     pub account_email: String,
     pub root_folder: String,
+    /// "drive_file" (least-privilege drive.file) or "drive_full" (full drive, reads manually uploaded weights)
+    #[serde(default = "default_gdrive_scope_mode")]
+    pub scope_mode: String,
     pub enable_cache: bool,
     pub sync_comfy_outputs: bool,
     pub cached_count: u32,
     pub cached_size_gb: f64,
     pub drive_total_gb: f64,
     pub drive_used_gb: f64,
+    #[serde(default)]
+    pub outputs_folder_id: Option<String>,
     pub token_configured: bool,
 }
 
@@ -136,12 +145,14 @@ impl Default for GoogleDriveConfig {
         Self {
             account_email: String::new(),
             root_folder: "ColabGPUDeck".to_string(),
+            scope_mode: default_gdrive_scope_mode(),
             enable_cache: true,
             sync_comfy_outputs: true,
             cached_count: 0,
             cached_size_gb: 0.0,
             drive_total_gb: 0.0,
             drive_used_gb: 0.0,
+            outputs_folder_id: None,
             token_configured: false,
         }
     }
@@ -280,6 +291,14 @@ pub struct GcsUploadProgress {
     pub percent: u8,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSyncStatus {
+    pub synced_count: u32,
+    pub latest_file: String,
+    pub last_sync_time: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionPhase {
@@ -325,6 +344,8 @@ pub struct RuntimeTelemetry {
     pub thinking_levels: String,
     pub last_prompt_tokens: Option<u64>,
     pub gcs_upload: Option<GcsUploadProgress>,
+    #[serde(default)]
+    pub output_sync: Option<OutputSyncStatus>,
     pub active_endpoint: Option<String>,
     pub comfy_url: Option<String>,
 }
@@ -362,6 +383,7 @@ impl Default for RuntimeTelemetry {
             thinking_levels: "low/high/xhigh".to_string(),
             last_prompt_tokens: None,
             gcs_upload: None,
+            output_sync: None,
             active_endpoint: None,
             comfy_url: None,
         }

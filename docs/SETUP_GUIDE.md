@@ -77,13 +77,16 @@ Colab 每次分配到的虚拟机磁盘均为临时环境，关机或断连后�
    - 在你创建 OAuth 桌面客户端的同一个 Google Cloud 项目中，进入 **API 和服务 → 已启用的 API 和服务 → 启用 API 和服务**，搜索并启用 **Google Drive API**。
 2. **绑定大容量网盘账号**：
    - 在 Colab GPU Deck 切换到 **配置** 页 → **云端持久化仓库** 选择 **Google Drive（免费大网盘）** → 点击 **绑定网盘**。
-   - 填写网盘根目录名（默认 `ColabGPUDeck`），点击 **拉起浏览器授权 Google Drive**（采用 `drive.file` 最小权限，仅访问本应用自己创建的目录，不会读取你网盘内的其他私人文件）。
-   - 令牌将加密保存在 Windows 凭据管理器，关机前也会自动擦除 Colab 临时盘上的 `rclone.conf`。
-3. **网盘目录结构（自动创建）**：
-   - `ColabGPUDeck/models/<MODEL_ID>/`：大语言模型 GGUF 与 `mmproj` 权重缓存
-   - `ColabGPUDeck/comfy_models/<MODEL_ID>/`：ComfyUI 图片 / 视频模型权重缓存
-   - `ColabGPUDeck/comfy_outputs/`：ComfyUI 生成的图片/视频成品（每 60 秒文件变更指纹检测增量 `rclone copy`，无改动零 API 请求，关机前强制同步且**永不删除历史作品**）
+   - 按使用习惯选择权限模式：
+     - 若你希望**手动把大模型权重上传到 Google 云端硬盘**并由本软件扫描加载，请选择 **完整读写 (`drive`)**；
+     - 若你仅希望由本软件自动从 Hugging Face 下载并缓存到网盘，不读取网盘其他文件，请选择 **最小权限 (`drive.file`)**。
+   - 令牌加密保存在 Windows 凭据管理器，关机前也会自动擦除 Colab 临时盘上的 `rclone.conf`。
+3. **网盘目录结构与模型导入**：
+   - `ColabGPUDeck/models/<模型名>/`：大语言模型 GGUF（支持单文件与 `*-00001-of-*.gguf` 分片）及 `mmproj` 视觉投影权重
+   - `ColabGPUDeck/comfy_models/<模型名>/`：ComfyUI 图片 / 视频模型权重（支持平铺或按 `checkpoints`/`diffusion_models`/`vae`/`text_encoders`/`loras` 子目录存放，开机自动配置 `extra_model_paths.yaml` 与符号链接归位）
+   - `ColabGPUDeck/comfy_outputs/`：ComfyUI 生成的图片/视频成品（15 秒本地零请求变更检测 + `--min-age 3s` 防半截文件上传 + 关机前强制刷盘，**永不删除历史作品**）
    - `ColabGPUDeck/comfy_user/`：ComfyUI 工作流与用户配置（开机自动恢复，运行时增量备份）
+   - **一键导入网盘已有模型**：将权重放入上述目录后，在 **模型库** 点击右上角 **「☁ 扫云盘」** 即可自动识别模型大小与文件并一键收录，无需重复从 Hugging Face 下载。
 
 ### 方案 B：GCS HMAC 模型秒装仓库（可选 · GCP 按量付费）
 

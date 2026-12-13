@@ -143,6 +143,7 @@ export function renderModelsView(root, ctx) {
           <div class="card-sub">支持大语言 (GGUF) / 图片 / 视频模型，添加后一键申卡下载即用</div>
         </div>
         <div class="row">
+          <button class="btn btn-sm" id="m-scan-gdrive" title="扫描 Google 云端硬盘已有权重">☁ 扫云盘</button>
           <button class="btn btn-sm" id="m-visit-hf">🧭 逛官网</button>
           <button class="btn btn-sm ${cfg.hfTokenConfigured ? "badge-green" : ""}" id="m-hf-token">🔑 Token ${cfg.hfTokenConfigured ? "✓" : ""}</button>
           <button class="btn btn-sm btn-primary" id="m-toggle-drawer">${store.addDrawerOpen ? "∧ 收起" : "🔍 添加模型"}</button>
@@ -156,6 +157,16 @@ export function renderModelsView(root, ctx) {
 
   root.querySelector("#m-visit-hf").onclick = () =>
     invoke("open_external_url", { url: "https://huggingface.co/models" });
+
+  root.querySelector("#m-scan-gdrive").onclick = async () => {
+    showToast("正在扫描 Google 云端硬盘中的大模型权重目录...");
+    try {
+      const items = await invoke("scan_gdrive_models");
+      openGdriveScanModal(items, ctx);
+    } catch (e) {
+      showToast(String(e), "err");
+    }
+  };
 
   root.querySelector("#m-toggle-drawer").onclick = () => {
     store.addDrawerOpen = !store.addDrawerOpen;
@@ -371,6 +382,83 @@ function openInspectModal(report, ctx) {
           showToast(String(e), "err");
         }
       };
+    }
+  );
+}
+
+function openGdriveScanModal(items, ctx) {
+  const { invoke, openModal, closeModal, showToast, store } = ctx;
+  const rootFolder = store.config?.gdrive?.rootFolder || "ColabGPUDeck";
+  const bodyHtml =
+    items.length === 0
+      ? `<div class="card mt-8" style="background:#121419">
+           <div style="font-weight:600">暂未在云盘目录中发现模型文件夹</div>
+           <div class="card-sub mt-6">
+             请将大模型权重按目录放入 Google 云端硬盘：<br/>
+             • 大语言模型（GGUF）：<code>${esc(rootFolder)}/models/&lt;模型名&gt;/</code><br/>
+             • 图片/视频模型（ComfyUI）：<code>${esc(rootFolder)}/comfy_models/&lt;模型名&gt;/</code><br/>
+             若为手动上传到网盘的文件，请确认已在「配置」页使用「完整读写 (drive)」模式绑定网盘。
+           </div>
+         </div>`
+      : `<div class="col mt-8">
+           ${items
+             .map(
+               (it, idx) => `
+               <div class="card" style="background:#121419;padding:10px">
+                 <div class="row-between">
+                   <div class="row flex-1" style="min-width:0">
+                     ${kindBadge(it.kind)}
+                     <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.id)}</strong>
+                   </div>
+                   <button class="btn btn-sm btn-primary" data-gd-import="${idx}">收录</button>
+                 </div>
+                 <div class="card-sub mt-6" style="font-family:Consolas,monospace">
+                   ${esc(it.drivePath)} · ${it.sizeGb.toFixed(1)}GB · ${it.fileCount} 个文件
+                   ${it.ggufFile ? ` · ${esc(it.ggufFile)}` : ""}
+                 </div>
+               </div>`
+             )
+             .join("")}
+         </div>`;
+
+  openModal(
+    `
+    <div class="card-title">Google 云端硬盘大模型扫描结果 (${items.length})</div>
+    <div class="card-sub mt-6">收录后连接显卡即可直接从云盘下载到显卡环境并自动完成安装与配置。</div>
+    ${bodyHtml}
+    <div class="row mt-10" style="justify-content:flex-end">
+      <button class="btn" id="gd-scan-close">关闭</button>
+    </div>
+    `,
+    (card) => {
+      card.querySelector("#gd-scan-close").onclick = closeModal;
+      card.querySelectorAll("[data-gd-import]").forEach((btn) => {
+        btn.onclick = async () => {
+          const item = items[Number(btn.dataset.gdImport)];
+          const gpuBadge = item.kind === "image" ? "L4" : "自动显卡";
+          try {
+            await invoke("add_custom_model", {
+              model: {
+                id: item.id,
+                name: item.name,
+                kind: item.kind,
+                hfRepo: `gdrive://${item.drivePath}`,
+                estSizeGb: item.sizeGb,
+                gpuBadge,
+                builtin: false,
+                uncensored: item.id.toLowerCase().includes("uncensored"),
+                selectedQuant: item.ggufFile ? "GGUF" : null,
+                ggufFile: item.ggufFile,
+                mmprojFile: item.mmprojFile,
+                paramLabel: "云盘权重",
+              },
+            });
+            showToast(`已收录云盘模型：${item.id}`);
+          } catch (e) {
+            showToast(String(e), "err");
+          }
+        };
+      });
     }
   );
 }

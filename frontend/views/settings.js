@@ -10,14 +10,17 @@ export function renderSettingsView(root, ctx) {
   const gdrive = cfg.gdrive || {
     accountEmail: "",
     rootFolder: "ColabGPUDeck",
+    scopeMode: "drive_file",
     enableCache: true,
     syncComfyOutputs: true,
     cachedCount: 0,
     cachedSizeGb: 0,
     driveTotalGb: 0,
     driveUsedGb: 0,
+    outputsFolderId: null,
     tokenConfigured: false,
   };
+  const scopeLabel = gdrive.scopeMode === "drive_full" ? "完整读写 (drive)" : "最小权限 (drive.file)";
 
   const storageBodyHtml =
     backend === "gdrive"
@@ -28,9 +31,10 @@ export function renderSettingsView(root, ctx) {
             ${esc(gdrive.tokenConfigured ? gdrive.accountEmail || "已绑定 Google Drive" : "未绑定 Google Drive")}
           </span>
           <span class="badge badge-blue" style="font-family:Consolas,monospace">${esc(gdrive.rootFolder || "ColabGPUDeck")}/</span>
-          <span class="badge badge-purple">rclone 复用大网盘 · $0</span>
+          <span class="badge badge-purple">${esc(scopeLabel)} · $0</span>
         </div>
         <div class="row">
+          ${gdrive.tokenConfigured ? `<button class="btn btn-sm" id="s-gd-open-out" title="打开云盘作品目录">📂 作品</button>` : ""}
           ${gdrive.tokenConfigured ? `<button class="btn btn-sm" id="s-gd-refresh">刷新</button>` : ""}
           <button class="btn btn-sm btn-primary" id="s-gd-bind">${gdrive.tokenConfigured ? "换网盘" : "绑定网盘"}</button>
           ${gdrive.tokenConfigured ? `<button class="btn btn-sm btn-danger-soft" id="s-gd-unlink">解绑</button>` : ""}
@@ -59,10 +63,10 @@ export function renderSettingsView(root, ctx) {
         </label>
         <label class="checkbox-row">
           <input type="checkbox" id="s-gd-sync" ${gdrive.syncComfyOutputs ? "checked" : ""} />
-          <span>自动备份 ComfyUI 作品与工作流（每 60 秒变更检测增量上传 + 关机前强制同步，无改动零请求）</span>
+          <span>自动上传 ComfyUI 生成的图片/视频与工作流（15 秒变更检测增量备份 + 关机前强制同步，无改动零请求）</span>
         </label>
       </div>
-      <div class="setting-hint">说明：采用 drive.file 最小权限，仅访问本应用创建的目录，不读取你的其他网盘文件；关机前会自动擦除云端临时凭证。</div>
+      <div class="setting-hint">目录结构：models/（LLM 权重）、comfy_models/（图/视频权重）、comfy_outputs/（自动上传作品）、comfy_user/（工作流）。关机自动擦除远端凭证。</div>
     `
       : `
       <div class="row-between mt-8">
@@ -255,6 +259,17 @@ export function renderSettingsView(root, ctx) {
     root.querySelector("#s-gd-cache").onchange = () => saveAll("gdrive");
     root.querySelector("#s-gd-sync").onchange = () => saveAll("gdrive");
 
+    const gdOpenOut = root.querySelector("#s-gd-open-out");
+    if (gdOpenOut) {
+      gdOpenOut.onclick = async () => {
+        try {
+          await invoke("open_gdrive_outputs_folder");
+        } catch (e) {
+          showToast(String(e), "err");
+        }
+      };
+    }
+
     const gdRefresh = root.querySelector("#s-gd-refresh");
     if (gdRefresh) {
       gdRefresh.onclick = async () => {
@@ -289,8 +304,16 @@ export function renderSettingsView(root, ctx) {
         <div class="card-sub mt-6">只需绑定 1 个大容量谷歌网盘账号，所有 Colab 算力账号均可共享其模型缓存与 ComfyUI 作品备份，令牌将加密存入 Windows 凭据管理器。</div>
 
         <div class="mt-8">
-          <div class="card-sub mb-6">网盘保存目录（将自动创建 models / comfy_models / comfy_outputs / comfy_user）：</div>
+          <div class="card-sub mb-6">网盘保存目录（自动使用 models / comfy_models / comfy_outputs / comfy_user）：</div>
           <input id="gd-folder" class="input" style="width:100%" value="${esc(gdrive.rootFolder || "ColabGPUDeck")}" placeholder="ColabGPUDeck" />
+        </div>
+
+        <div class="mt-8">
+          <div class="card-sub mb-6">网盘权限模式：</div>
+          <select id="gd-scope" class="select" style="width:100%">
+            <option value="drive_full" ${gdrive.scopeMode === "drive_full" ? "selected" : ""}>完整读写 (drive) — 支持读取你手动上传到网盘的大模型权重</option>
+            <option value="drive_file" ${gdrive.scopeMode !== "drive_full" ? "selected" : ""}>最小权限 (drive.file) — 仅读写本软件自动缓存的目录，不接触其他私人文件</option>
+          </select>
         </div>
 
         <div class="card mt-10" style="background:#121419">
@@ -320,12 +343,14 @@ export function renderSettingsView(root, ctx) {
             const clientId = card.querySelector("#gd-cid").value.trim();
             const clientSecret = card.querySelector("#gd-csec").value.trim();
             const rootFolder = card.querySelector("#gd-folder").value.trim();
+            const scopeMode = card.querySelector("#gd-scope").value;
             showToast("请在打开的浏览器中完成 Google Drive 授权...");
             try {
               const stats = await invoke("connect_google_drive_oauth", {
                 clientId: clientId || null,
                 clientSecret: clientSecret || null,
                 rootFolder: rootFolder || null,
+                scopeMode,
               });
               showToast(`已绑定 Google Drive：${stats.accountEmail}`);
               closeModal();
@@ -337,10 +362,12 @@ export function renderSettingsView(root, ctx) {
           card.querySelector("#gd-rt-save").onclick = async () => {
             const refreshToken = card.querySelector("#gd-rt").value.trim();
             const rootFolder = card.querySelector("#gd-folder").value.trim();
+            const scopeMode = card.querySelector("#gd-scope").value;
             try {
               const stats = await invoke("import_google_drive_refresh_token", {
                 refreshToken,
                 rootFolder: rootFolder || null,
+                scopeMode,
               });
               showToast(`已绑定 Google Drive：${stats.accountEmail}`);
               closeModal();

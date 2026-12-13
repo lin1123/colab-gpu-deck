@@ -5,7 +5,7 @@ use crate::core::colab_api::{
     next_poll_delay_secs, AssignedRuntime, ColabError,
 };
 use crate::core::gcs_store::{self, GcsBucketStats};
-use crate::core::gdrive_store::{self, GdriveStats};
+use crate::core::gdrive_store::{self, GdriveDiscoveredModel, GdriveStats};
 use crate::core::hf_hub::{self, HfInspectReport, HfSearchResult};
 use crate::core::integrations;
 use crate::core::logger::AppLogger;
@@ -17,10 +17,10 @@ use crate::core::models::{
 use crate::core::proxy_gateway::{self, GatewayState};
 use crate::core::remote_scripts::{
     build_comfy_bootstrap_script, build_llm_bootstrap_script, GdriveRuntimeAuth,
-    RemoteBootstrapParams, FLUSH_SYNC_CMD, TELEMETRY_PROBE_CMD,
+    RemoteBootstrapParams, FLUSH_SYNC_CMD, MANUAL_SYNC_NOW_CMD, TELEMETRY_PROBE_CMD,
 };
 use crate::core::ssh_tunnel::{
-    load_or_generate_ed25519, parse_telemetry_output, ActiveSshSession,
+    load_or_generate_ed25519, parse_output_sync_line, parse_telemetry_output, ActiveSshSession,
 };
 use crate::core::vault::Vault;
 use chrono::Utc;
@@ -386,10 +386,12 @@ async fn apply_gdrive_stats_to_config(
             cfg.gdrive.account_email = stats.account_email.clone();
         }
         cfg.gdrive.root_folder = stats.root_folder.clone();
+        cfg.gdrive.scope_mode = stats.scope_mode.clone();
         cfg.gdrive.cached_count = stats.cached_count;
         cfg.gdrive.cached_size_gb = stats.cached_size_gb;
         cfg.gdrive.drive_total_gb = stats.drive_total_gb;
         cfg.gdrive.drive_used_gb = stats.drive_used_gb;
+        cfg.gdrive.outputs_folder_id = stats.outputs_folder_id.clone();
         cfg.gdrive.token_configured = true;
         state
             .vault
@@ -419,8 +421,9 @@ async fn connect_google_drive_oauth(
     client_id: Option<String>,
     client_secret: Option<String>,
     root_folder: Option<String>,
+    scope_mode: Option<String>,
 ) -> Result<GdriveStats, String> {
-    let (cid, csec, proxy, folder) = {
+    let (cid, csec, proxy, folder, effective_scope) = {
         let mut cfg = state.config.write().await;
         if let Some(id) = client_id.filter(|s| !s.trim().is_empty()) {
             cfg.oauth.client_id = id.trim().to_string();
@@ -431,12 +434,16 @@ async fn connect_google_drive_oauth(
         if let Some(rf) = root_folder.filter(|s| !s.trim().is_empty()) {
             cfg.gdrive.root_folder = gdrive_store::normalize_root_folder(&rf);
         }
+        if let Some(sm) = scope_mode.filter(|s| s == "drive_file" || s == "drive_full") {
+            cfg.gdrive.scope_mode = sm;
+        }
         let _ = state.vault.save_config(&cfg);
         (
             cfg.oauth.client_id.clone(),
             cfg.oauth.client_secret.clone(),
             cfg.proxy.clone(),
             cfg.gdrive.root_folder.clone(),
+            cfg.gdrive.scope_mode.clone(),
         )
     };
 
@@ -450,7 +457,7 @@ async fn connect_google_drive_oauth(
         &client,
         &cid,
         &csec,
-        gdrive_store::GDRIVE_OAUTH_SCOPES,
+        gdrive_store::oauth_scopes_for_mode(&effective_scope),
         |url| {
             app_clone
                 .opener()
@@ -470,9 +477,10 @@ async fn connect_google_drive_oauth(
         .set_gdrive_refresh_token(&refresh_token)
         .map_err(|e| format!("保存 Google Drive 凭据失败: {e}"))?;
 
-    let mut stats = gdrive_store::fetch_drive_stats(&client, &bundle.access_token, &folder)
-        .await
-        .map_err(|e| format!("读取 Google Drive 容量失败: {e}"))?;
+    let mut stats =
+        gdrive_store::fetch_drive_stats(&client, &bundle.access_token, &folder, &effective_scope)
+            .await
+            .map_err(|e| format!("读取 Google Drive 容量失败: {e}"))?;
     if stats.account_email.is_empty() {
         stats.account_email = bundle.email;
     }
@@ -486,20 +494,25 @@ async fn import_google_drive_refresh_token(
     state: State<'_, Arc<AppState>>,
     refresh_token: String,
     root_folder: Option<String>,
+    scope_mode: Option<String>,
 ) -> Result<GdriveStats, String> {
     let rt = refresh_token.trim().to_string();
     if rt.is_empty() {
         return Err("Google Drive Refresh Token 不能为空".to_string());
     }
-    let (oauth, proxy, folder) = {
+    let (oauth, proxy, folder, effective_scope) = {
         let mut cfg = state.config.write().await;
         if let Some(rf) = root_folder.filter(|s| !s.trim().is_empty()) {
             cfg.gdrive.root_folder = gdrive_store::normalize_root_folder(&rf);
+        }
+        if let Some(sm) = scope_mode.filter(|s| s == "drive_file" || s == "drive_full") {
+            cfg.gdrive.scope_mode = sm;
         }
         (
             cfg.oauth.clone(),
             cfg.proxy.clone(),
             cfg.gdrive.root_folder.clone(),
+            cfg.gdrive.scope_mode.clone(),
         )
     };
     let client = state.http_client(&proxy).await?;
@@ -507,7 +520,7 @@ async fn import_google_drive_refresh_token(
         colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
             .await
             .map_err(|e| e.to_string())?;
-    let stats = gdrive_store::fetch_drive_stats(&client, &access_token, &folder)
+    let stats = gdrive_store::fetch_drive_stats(&client, &access_token, &folder, &effective_scope)
         .await
         .map_err(|e| format!("验证 Google Drive Token 失败: {e}"))?;
 
@@ -524,12 +537,13 @@ async fn refresh_gdrive_stats(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<GdriveStats, String> {
-    let (oauth, proxy, folder) = {
+    let (oauth, proxy, folder, scope_mode) = {
         let cfg = state.config.read().await;
         (
             cfg.oauth.clone(),
             cfg.proxy.clone(),
             cfg.gdrive.root_folder.clone(),
+            cfg.gdrive.scope_mode.clone(),
         )
     };
     let rt = state
@@ -543,11 +557,103 @@ async fn refresh_gdrive_stats(
         colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
             .await
             .map_err(|e| e.to_string())?;
-    let stats = gdrive_store::fetch_drive_stats(&client, &access_token, &folder)
+    let stats = gdrive_store::fetch_drive_stats(&client, &access_token, &folder, &scope_mode)
         .await
         .map_err(|e| e.to_string())?;
 
     apply_gdrive_stats_to_config(&app, &state, stats).await
+}
+
+#[tauri::command]
+async fn scan_gdrive_models(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<GdriveDiscoveredModel>, String> {
+    let (oauth, proxy, folder) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.oauth.clone(),
+            cfg.proxy.clone(),
+            cfg.gdrive.root_folder.clone(),
+        )
+    };
+    let rt = state
+        .vault
+        .get_gdrive_refresh_token()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "尚未绑定 Google Drive，请先在「配置」页绑定你的谷歌网盘".to_string())?;
+    let client = state.http_client(&proxy).await?;
+    let access_token =
+        colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
+            .await
+            .map_err(|e| e.to_string())?;
+    let models = gdrive_store::scan_drive_models(&client, &access_token, &folder)
+        .await
+        .map_err(|e| format!("扫描 Google Drive 模型目录失败: {e}"))?;
+    state.logger.info(
+        "云盘",
+        format!("已从 Google Drive ({folder}) 扫描到 {} 个大模型目录", models.len()),
+    );
+    Ok(models)
+}
+
+#[tauri::command]
+async fn sync_comfy_outputs_now(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let ssh_arc = {
+        let sess = state.session.lock().await;
+        sess.as_ref()
+            .and_then(|s| s.ssh.clone())
+            .ok_or_else(|| "当前没有在线的显卡会话，无法同步作品".to_string())?
+    };
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let guard = ssh_arc.lock().await;
+        guard.exec_command(MANUAL_SYNC_NOW_CMD).await
+    })
+    .await
+    .map_err(|_| "同步超时（30 秒），大视频文件仍在后台继续上传".to_string())?
+    .map_err(|e| format!("执行云盘同步失败: {e}"))?;
+
+    let (out, _) = res;
+    if out.contains("NO_SYNC_SCRIPT") {
+        return Err("当前会话未启用 Google Drive 作品自动同步，请先在「配置」页绑定网盘并勾选同步".to_string());
+    }
+    if let Some(status) = out.lines().rev().find_map(parse_output_sync_line) {
+        let msg = format!(
+            "已同步 {} 个作品到 Google Drive（最新：{}）",
+            status.synced_count, status.latest_file
+        );
+        {
+            let mut tel = state.telemetry.write().await;
+            tel.output_sync = Some(status);
+        }
+        state.logger.info("云盘", &msg);
+        state.emit_telemetry(&app).await;
+        return Ok(msg);
+    }
+    state.logger.info("云盘", "已触发 Google Drive 作品同步");
+    Ok("已触发 Google Drive 作品同步".to_string())
+}
+
+#[tauri::command]
+async fn open_gdrive_outputs_folder(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let (folder_id, root_folder) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.gdrive.outputs_folder_id.clone(),
+            cfg.gdrive.root_folder.clone(),
+        )
+    };
+    let url = gdrive_store::build_outputs_folder_url(folder_id.as_deref(), &root_folder);
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| format!("无法打开 Google Drive 链接: {e}"))?;
+    Ok(url)
 }
 
 #[tauri::command]
@@ -563,6 +669,7 @@ async fn disconnect_google_drive(
         cfg.gdrive.cached_size_gb = 0.0;
         cfg.gdrive.drive_total_gb = 0.0;
         cfg.gdrive.drive_used_gb = 0.0;
+        cfg.gdrive.outputs_folder_id = None;
         cfg.gdrive.token_configured = false;
         state
             .vault
@@ -1551,6 +1658,7 @@ async fn run_provision_and_monitor_loop(
             tel.disk_used_gb = parsed.disk_used_gb;
             tel.disk_total_gb = parsed.disk_total_gb;
             tel.gcs_upload = parsed.gcs_upload;
+            tel.output_sync = parsed.output_sync;
             tel.session_elapsed_secs = elapsed;
             tel.session_cost_ccu = cost;
             tel.latency_ms = metrics.last_latency_ms;
@@ -2016,6 +2124,9 @@ pub fn run() {
             connect_google_drive_oauth,
             import_google_drive_refresh_token,
             refresh_gdrive_stats,
+            scan_gdrive_models,
+            sync_comfy_outputs_now,
+            open_gdrive_outputs_folder,
             disconnect_google_drive,
             save_hf_token,
             search_hf_models,

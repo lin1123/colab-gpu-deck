@@ -76,6 +76,12 @@ export function patchConsoleTelemetry(root, store) {
          </div>`
       : "";
   }
+  const syncEl = root.querySelector("#t-output-sync");
+  if (syncEl) {
+    syncEl.textContent = tel.outputSync
+      ? `已自动上传 ${tel.outputSync.syncedCount} 个作品（最新: ${tel.outputSync.latestFile} · ${tel.outputSync.lastSyncTime}）`
+      : "生成图片/视频后自动上传至 Google Drive";
+  }
   return true;
 }
 
@@ -290,6 +296,20 @@ export function renderConsoleView(root, ctx) {
                <span class="conn-label">ComfyUI</span>
                <span class="conn-val">${esc(conn.comfyUrl)}</span>
                <button class="btn btn-sm btn-primary" id="c-open-comfy">打开面板</button>
+             </div>
+             <div class="conn-row mt-6">
+               <span class="conn-label">云盘作品</span>
+               <span class="card-sub" id="t-output-sync" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                 ${esc(
+                   tel.outputSync
+                     ? `已自动上传 ${tel.outputSync.syncedCount} 个作品（最新: ${tel.outputSync.latestFile} · ${tel.outputSync.lastSyncTime}）`
+                     : "生成图片/视频后自动上传至 Google Drive"
+                 )}
+               </span>
+               <div class="row">
+                 <button class="btn btn-sm" id="c-sync-now" ${isOnline ? "" : "disabled"}>☁ 立即同步</button>
+                 <button class="btn btn-sm" id="c-open-drive-out">📂 打开</button>
+               </div>
              </div>`
           : ""
       }
@@ -414,6 +434,30 @@ export function renderConsoleView(root, ctx) {
   const openComfy = root.querySelector("#c-open-comfy");
   if (openComfy) {
     openComfy.onclick = () => invoke("open_external_url", { url: conn.comfyUrl });
+  }
+
+  const syncNowBtn = root.querySelector("#c-sync-now");
+  if (syncNowBtn) {
+    syncNowBtn.onclick = async () => {
+      try {
+        showToast("正在同步最新生成作品到 Google Drive...");
+        const msg = await invoke("sync_comfy_outputs_now");
+        showToast(msg);
+      } catch (e) {
+        showToast(String(e), "err");
+      }
+    };
+  }
+
+  const openDriveOut = root.querySelector("#c-open-drive-out");
+  if (openDriveOut) {
+    openDriveOut.onclick = async () => {
+      try {
+        await invoke("open_gdrive_outputs_folder");
+      } catch (e) {
+        showToast(String(e), "err");
+      }
+    };
   }
 
   root.querySelector("#c-codex").onclick = async () => {

@@ -1,3 +1,4 @@
+use crate::core::models::ModelKind;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{Duration, Utc};
@@ -9,9 +10,28 @@ use thiserror::Error;
 
 /// Least-privilege Google Drive scope: only accesses files/folders created by this app,
 /// while still supporting `about.get` storage quota queries.
-pub const GDRIVE_OAUTH_SCOPES: &str =
+pub const GDRIVE_SCOPE_FILE: &str =
     "openid email profile https://www.googleapis.com/auth/drive.file";
+/// Full Google Drive scope: allows reading model weight folders manually uploaded by the user.
+pub const GDRIVE_SCOPE_FULL: &str =
+    "openid email profile https://www.googleapis.com/auth/drive";
 const GDRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+
+pub fn oauth_scopes_for_mode(scope_mode: &str) -> &'static str {
+    if scope_mode == "drive_full" {
+        GDRIVE_SCOPE_FULL
+    } else {
+        GDRIVE_SCOPE_FILE
+    }
+}
+
+pub fn rclone_scope_for_mode(scope_mode: &str) -> &'static str {
+    if scope_mode == "drive_full" {
+        "drive"
+    } else {
+        "drive.file"
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum GdriveError {
@@ -30,10 +50,25 @@ pub enum GdriveError {
 pub struct GdriveStats {
     pub account_email: String,
     pub root_folder: String,
+    pub scope_mode: String,
     pub cached_count: u32,
     pub cached_size_gb: f64,
     pub drive_total_gb: f64,
     pub drive_used_gb: f64,
+    pub outputs_folder_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GdriveDiscoveredModel {
+    pub id: String,
+    pub name: String,
+    pub kind: ModelKind,
+    pub drive_path: String,
+    pub size_gb: f64,
+    pub file_count: usize,
+    pub gguf_file: Option<String>,
+    pub mmproj_file: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +76,14 @@ pub struct DriveAboutInfo {
     pub account_email: String,
     pub drive_total_gb: f64,
     pub drive_used_gb: f64,
+}
+
+#[derive(Debug, Clone)]
+struct DriveFileEntry {
+    id: String,
+    name: String,
+    size: u64,
+    is_folder: bool,
 }
 
 pub fn normalize_root_folder(raw: &str) -> String {
@@ -56,6 +99,15 @@ pub fn normalize_root_folder(raw: &str) -> String {
     }
 }
 
+pub fn build_outputs_folder_url(outputs_folder_id: Option<&str>, root_folder: &str) -> String {
+    if let Some(id) = outputs_folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("https://drive.google.com/drive/folders/{id}")
+    } else {
+        let folder = normalize_root_folder(root_folder);
+        format!("https://drive.google.com/drive/search?q={folder}")
+    }
+}
+
 /// Builds a complete `rclone.conf` for Google Drive and returns it as standard Base64
 /// so remote bash scripts can decode it directly with `chmod 600` without shell quoting issues.
 pub fn build_rclone_conf_base64(
@@ -63,6 +115,7 @@ pub fn build_rclone_conf_base64(
     client_secret: &str,
     access_token: &str,
     refresh_token: &str,
+    scope_mode: &str,
 ) -> String {
     let expiry = (Utc::now() + Duration::minutes(50)).to_rfc3339();
     let token_json = json!({
@@ -80,7 +133,8 @@ pub fn build_rclone_conf_base64(
     if !client_secret.trim().is_empty() {
         conf.push_str(&format!("client_secret = {}\n", client_secret.trim()));
     }
-    conf.push_str("scope = drive.file\n");
+    let scope = rclone_scope_for_mode(scope_mode);
+    conf.push_str(&format!("scope = {scope}\n"));
     conf.push_str(&format!("token = {token_json}\n"));
 
     STANDARD.encode(conf.as_bytes())
@@ -134,6 +188,50 @@ pub fn sum_file_sizes_from_list_json(json_str: &str) -> Result<(usize, u64), Gdr
     Ok((files.len(), total_bytes))
 }
 
+pub fn infer_comfy_kind(folder_name: &str) -> ModelKind {
+    let lower = folder_name.to_lowercase();
+    if lower.contains("video")
+        || lower.contains("wan")
+        || lower.contains("minimax")
+        || lower.contains("hunyuan")
+        || lower.contains("ltx")
+        || lower.contains("cogvideo")
+        || lower.contains("mochi")
+        || lower.contains("i2v")
+        || lower.contains("t2v")
+    {
+        ModelKind::Video
+    } else {
+        ModelKind::Image
+    }
+}
+
+pub fn select_primary_gguf_and_mmproj(file_names: &[String]) -> (Option<String>, Option<String>) {
+    let mut mmproj: Option<String> = None;
+    let mut ggufs: Vec<&String> = Vec::new();
+    for name in file_names {
+        let lower = name.to_lowercase();
+        if !lower.ends_with(".gguf") {
+            continue;
+        }
+        if lower.contains("mmproj") {
+            if mmproj.is_none() || lower.contains("f16") {
+                mmproj = Some(name.clone());
+            }
+        } else {
+            ggufs.push(name);
+        }
+    }
+    ggufs.sort();
+    // Prefer shard 00001-of-* if the model is split across multiple GGUF files
+    let primary = ggufs
+        .iter()
+        .find(|n| n.to_lowercase().contains("-00001-of-"))
+        .or_else(|| ggufs.first())
+        .map(|s| (*s).clone());
+    (primary, mmproj)
+}
+
 async fn find_child_folder_id(
     client: &Client,
     access_token: &str,
@@ -166,20 +264,18 @@ async fn find_child_folder_id(
     Ok(id)
 }
 
-async fn list_child_folder_ids(
+async fn list_child_entries(
     client: &Client,
     access_token: &str,
     parent_id: &str,
-) -> Result<Vec<String>, GdriveError> {
-    let q = format!(
-        "'{parent_id}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-    );
+) -> Result<Vec<DriveFileEntry>, GdriveError> {
+    let q = format!("'{parent_id}' in parents and trashed = false");
     let mut url = url::Url::parse(&format!("{GDRIVE_API_BASE}/files"))
         .map_err(|e| GdriveError::Parse(e.to_string()))?;
     url.query_pairs_mut()
         .append_pair("q", &q)
-        .append_pair("fields", "files(id)")
-        .append_pair("pageSize", "100");
+        .append_pair("fields", "files(id,name,size,mimeType)")
+        .append_pair("pageSize", "200");
 
     let resp = client.get(url).bearer_auth(access_token).send().await?;
     let status = resp.status().as_u16();
@@ -189,47 +285,80 @@ async fn list_child_folder_ids(
     }
     let val: Value =
         serde_json::from_str(&body).map_err(|e| GdriveError::Parse(e.to_string()))?;
-    let ids = val
-        .get("files")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.get("id").and_then(|v| v.as_str()).map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(ids)
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let size = item
+                .get("size")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let is_folder = item
+                .get("mimeType")
+                .and_then(|v| v.as_str())
+                .map(|m| m == "application/vnd.google-apps.folder")
+                .unwrap_or(false);
+            out.push(DriveFileEntry {
+                id: id.to_string(),
+                name,
+                size,
+                is_folder,
+            });
+        }
+    }
+    Ok(out)
 }
 
-async fn sum_folder_direct_files(
+async fn inspect_model_folder_summary(
     client: &Client,
     access_token: &str,
     folder_id: &str,
-) -> Result<u64, GdriveError> {
-    let q = format!(
-        "'{folder_id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
-    );
-    let mut url = url::Url::parse(&format!("{GDRIVE_API_BASE}/files"))
-        .map_err(|e| GdriveError::Parse(e.to_string()))?;
-    url.query_pairs_mut()
-        .append_pair("q", &q)
-        .append_pair("fields", "files(size)")
-        .append_pair("pageSize", "200");
+) -> Result<(usize, u64, Vec<String>), GdriveError> {
+    let entries = list_child_entries(client, access_token, folder_id).await?;
+    let mut file_count = 0_usize;
+    let mut total_bytes = 0_u64;
+    let mut file_names = Vec::new();
+    let mut sub_folders = Vec::new();
 
-    let resp = client.get(url).bearer_auth(access_token).send().await?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await?;
-    if status != 200 {
-        return Err(GdriveError::Api(status, body));
+    for e in entries {
+        if e.is_folder {
+            sub_folders.push(e.id);
+        } else {
+            file_count += 1;
+            total_bytes = total_bytes.saturating_add(e.size);
+            file_names.push(e.name);
+        }
     }
-    let (_, bytes) = sum_file_sizes_from_list_json(&body)?;
-    Ok(bytes)
+
+    // One level deep for structured ComfyUI model folders (e.g. checkpoints/, vae/, diffusion_models/)
+    for sub_id in sub_folders.into_iter().take(12) {
+        if let Ok(sub_entries) = list_child_entries(client, access_token, &sub_id).await {
+            for se in sub_entries {
+                if !se.is_folder {
+                    file_count += 1;
+                    total_bytes = total_bytes.saturating_add(se.size);
+                    file_names.push(se.name);
+                }
+            }
+        }
+    }
+
+    Ok((file_count, total_bytes, file_names))
 }
 
 pub async fn fetch_drive_stats(
     client: &Client,
     access_token: &str,
     root_folder_raw: &str,
+    scope_mode: &str,
 ) -> Result<GdriveStats, GdriveError> {
     let root_folder = normalize_root_folder(root_folder_raw);
 
@@ -250,23 +379,35 @@ pub async fn fetch_drive_stats(
 
     let mut cached_count: u32 = 0;
     let mut total_bytes: u64 = 0;
+    let mut outputs_folder_id: Option<String> = None;
 
     if let Ok(Some(root_id)) = find_child_folder_id(client, access_token, "root", &root_folder).await
     {
+        outputs_folder_id = find_child_folder_id(client, access_token, &root_id, "comfy_outputs")
+            .await
+            .ok()
+            .flatten();
+
         for category in ["models", "comfy_models"] {
             let Ok(Some(cat_id)) =
                 find_child_folder_id(client, access_token, &root_id, category).await
             else {
                 continue;
             };
-            let Ok(model_dirs) = list_child_folder_ids(client, access_token, &cat_id).await else {
+            let Ok(entries) = list_child_entries(client, access_token, &cat_id).await else {
                 continue;
             };
+            let model_dirs: Vec<String> = entries
+                .into_iter()
+                .filter(|e| e.is_folder)
+                .map(|e| e.id)
+                .collect();
             cached_count += model_dirs.len() as u32;
             let sizes: Vec<u64> = stream::iter(model_dirs)
                 .map(|dir_id| async move {
-                    sum_folder_direct_files(client, access_token, &dir_id)
+                    inspect_model_folder_summary(client, access_token, &dir_id)
                         .await
+                        .map(|(_, bytes, _)| bytes)
                         .unwrap_or(0)
                 })
                 .buffer_unordered(4)
@@ -282,11 +423,74 @@ pub async fn fetch_drive_stats(
     Ok(GdriveStats {
         account_email: about.account_email,
         root_folder,
+        scope_mode: scope_mode.to_string(),
         cached_count,
         cached_size_gb,
         drive_total_gb: about.drive_total_gb,
         drive_used_gb: about.drive_used_gb,
+        outputs_folder_id,
     })
+}
+
+/// Scans `<root_folder>/models/` and `<root_folder>/comfy_models/` on Google Drive
+/// so users can directly discover and import model weights stored in their Drive.
+pub async fn scan_drive_models(
+    client: &Client,
+    access_token: &str,
+    root_folder_raw: &str,
+) -> Result<Vec<GdriveDiscoveredModel>, GdriveError> {
+    let root_folder = normalize_root_folder(root_folder_raw);
+    let Some(root_id) = find_child_folder_id(client, access_token, "root", &root_folder).await?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut discovered = Vec::new();
+    for (category, is_llm) in [("models", true), ("comfy_models", false)] {
+        let Ok(Some(cat_id)) =
+            find_child_folder_id(client, access_token, &root_id, category).await
+        else {
+            continue;
+        };
+        let Ok(entries) = list_child_entries(client, access_token, &cat_id).await else {
+            continue;
+        };
+        let folders: Vec<DriveFileEntry> = entries.into_iter().filter(|e| e.is_folder).collect();
+        let root_ref = &root_folder;
+
+        let batch: Vec<GdriveDiscoveredModel> = stream::iter(folders)
+            .map(|folder| async move {
+                let (file_count, bytes, names) =
+                    inspect_model_folder_summary(client, access_token, &folder.id)
+                        .await
+                        .unwrap_or((0, 0, Vec::new()));
+                let size_gb = ((bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
+                let (kind, gguf_file, mmproj_file) = if is_llm {
+                    let (gguf, mmproj) = select_primary_gguf_and_mmproj(&names);
+                    (ModelKind::Llm, gguf, mmproj)
+                } else {
+                    (infer_comfy_kind(&folder.name), None, None)
+                };
+                GdriveDiscoveredModel {
+                    id: folder.name.clone(),
+                    name: format!("{} (云盘)", folder.name),
+                    kind,
+                    drive_path: format!("{root_ref}/{category}/{}", folder.name),
+                    size_gb,
+                    file_count,
+                    gguf_file,
+                    mmproj_file,
+                }
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+
+        discovered.extend(batch);
+    }
+
+    discovered.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(discovered)
 }
 
 #[cfg(test)]
@@ -301,15 +505,46 @@ mod tests {
     }
 
     #[test]
-    fn builds_decodable_rclone_conf() {
-        let b64 = build_rclone_conf_base64("cid-123", "csec-456", "acc-tok", "ref-tok");
-        let decoded = String::from_utf8(STANDARD.decode(b64).expect("decode")).expect("utf8");
-        assert!(decoded.contains("[gdrive]"));
-        assert!(decoded.contains("type = drive"));
-        assert!(decoded.contains("client_id = cid-123"));
-        assert!(decoded.contains("client_secret = csec-456"));
-        assert!(decoded.contains("scope = drive.file"));
-        assert!(decoded.contains("\"refresh_token\":\"ref-tok\""));
+    fn builds_decodable_rclone_conf_for_both_scopes() {
+        let b64_file =
+            build_rclone_conf_base64("cid-123", "csec-456", "acc-tok", "ref-tok", "drive_file");
+        let decoded_file =
+            String::from_utf8(STANDARD.decode(b64_file).expect("decode")).expect("utf8");
+        assert!(decoded_file.contains("[gdrive]"));
+        assert!(decoded_file.contains("scope = drive.file"));
+
+        let b64_full =
+            build_rclone_conf_base64("cid-123", "", "acc-tok", "ref-tok", "drive_full");
+        let decoded_full =
+            String::from_utf8(STANDARD.decode(b64_full).expect("decode")).expect("utf8");
+        assert!(decoded_full.contains("scope = drive\n"));
+        assert!(!decoded_full.contains("client_secret"));
+    }
+
+    #[test]
+    fn selects_sharded_gguf_and_mmproj_and_infers_comfy_kind() {
+        let files = vec![
+            "model-00002-of-00003.gguf".to_string(),
+            "model-00001-of-00003.gguf".to_string(),
+            "mmproj-model-f16.gguf".to_string(),
+        ];
+        let (gguf, mmproj) = select_primary_gguf_and_mmproj(&files);
+        assert_eq!(gguf.as_deref(), Some("model-00001-of-00003.gguf"));
+        assert_eq!(mmproj.as_deref(), Some("mmproj-model-f16.gguf"));
+        assert_eq!(infer_comfy_kind("Wan2.1-I2V-14B"), ModelKind::Video);
+        assert_eq!(infer_comfy_kind("Flux-Dev-FP8"), ModelKind::Image);
+    }
+
+    #[test]
+    fn builds_outputs_url_with_or_without_folder_id() {
+        assert_eq!(
+            build_outputs_folder_url(Some("abc123"), "ColabGPUDeck"),
+            "https://drive.google.com/drive/folders/abc123"
+        );
+        assert_eq!(
+            build_outputs_folder_url(None, "ColabGPUDeck"),
+            "https://drive.google.com/drive/search?q=ColabGPUDeck"
+        );
     }
 
     #[test]

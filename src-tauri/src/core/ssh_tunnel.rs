@@ -1,4 +1,4 @@
-use crate::core::models::GcsUploadProgress;
+use crate::core::models::{GcsUploadProgress, OutputSyncStatus};
 use base64ct::LineEnding;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -45,6 +45,7 @@ pub struct ParsedTelemetry {
     pub disk_used_gb: f64,
     pub disk_total_gb: f64,
     pub gcs_upload: Option<GcsUploadProgress>,
+    pub output_sync: Option<OutputSyncStatus>,
 }
 
 struct ColabSshHandler;
@@ -316,11 +317,29 @@ pub fn parse_gcs_progress_line(raw: &str) -> Option<GcsUploadProgress> {
     })
 }
 
+pub fn parse_output_sync_line(raw: &str) -> Option<OutputSyncStatus> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "NONE" {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('|').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let synced_count = parts[0].trim().parse::<u32>().ok()?;
+    Some(OutputSyncStatus {
+        synced_count,
+        latest_file: parts[1].trim().to_string(),
+        last_sync_time: parts[2].trim().to_string(),
+    })
+}
+
 pub fn parse_telemetry_output(raw: &str) -> ParsedTelemetry {
     let mut gpu_line = "";
     let mut mem_line = "";
     let mut disk_line = "";
     let mut gcs_line = "";
+    let mut sync_line = "";
     let mut section = 0_u8;
 
     for line in raw.lines() {
@@ -334,6 +353,9 @@ pub fn parse_telemetry_output(raw: &str) -> ParsedTelemetry {
         } else if t == "---GCS---" {
             section = 3;
             continue;
+        } else if t == "---SYNC---" {
+            section = 4;
+            continue;
         }
         if t.is_empty() {
             continue;
@@ -343,6 +365,7 @@ pub fn parse_telemetry_output(raw: &str) -> ParsedTelemetry {
             1 if mem_line.is_empty() => mem_line = t,
             2 if disk_line.is_empty() => disk_line = t,
             3 => gcs_line = t,
+            4 => sync_line = t,
             _ => {}
         }
     }
@@ -390,6 +413,7 @@ pub fn parse_telemetry_output(raw: &str) -> ParsedTelemetry {
         disk_used_gb,
         disk_total_gb,
         gcs_upload: parse_gcs_progress_line(gcs_line),
+        output_sync: parse_output_sync_line(sync_line),
     }
 }
 
@@ -408,7 +432,7 @@ mod tests {
 
     #[test]
     fn parses_telemetry_and_gcs_progress() {
-        let sample = "NVIDIA A100-SXM4-80GB, 0, 34, 62.4, 45670, 81920\n---MEM---\n4403,171008\n---DISK---\n59,236\n---GCS---\n1/2|Qwen4-35B-A3B-Uncensored.Q8_0.gguf|15\n";
+        let sample = "NVIDIA A100-SXM4-80GB, 0, 34, 62.4, 45670, 81920\n---MEM---\n4403,171008\n---DISK---\n59,236\n---GCS---\n1/2|Qwen4-35B-A3B-Uncensored.Q8_0.gguf|15\n---SYNC---\n4|ComfyUI_00004_.mp4|14:32:10\n";
         let parsed = parse_telemetry_output(sample);
         assert_eq!(parsed.gpu_name, "NVIDIA A100-SXM4-80GB");
         assert_eq!(parsed.temp_c, 34);
@@ -419,5 +443,9 @@ mod tests {
         assert_eq!(gcs.file_total, 2);
         assert_eq!(gcs.percent, 15);
         assert_eq!(gcs.filename, "Qwen4-35B-A3B-Uncensored.Q8_0.gguf");
+        let sync = parsed.output_sync.expect("output sync");
+        assert_eq!(sync.synced_count, 4);
+        assert_eq!(sync.latest_file, "ComfyUI_00004_.mp4");
+        assert_eq!(sync.last_sync_time, "14:32:10");
     }
 }

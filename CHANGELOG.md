@@ -8,11 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Google Drive 持久化仓库（`rclone` 零额外费用方案）**：
-  - 新增独立的大容量 Google Drive 账号 OAuth2 PKCE 授权（最小权限 `drive.file`）与 Refresh Token 导入，令牌存入 Windows 凭据管理器。
-  - 在「配置」页支持自由切换 `Google Drive（免费大网盘）` 与 `GCS 存储桶（GCP 付费）`，实时展示网盘容量与已缓存模型统计。
-  - LLM（GGUF + `mmproj`）与 ComfyUI（图片 / 视频模型）全面接入 Google Drive 缓存读写，内置 `--tpslimit 4` 速率保护。
-  - ComfyUI 新增历史工作流开机自动恢复、每 60 秒文件指纹变更检测增量备份（无改动零 API 请求，绝不误删历史作品）以及关机前强制同步并擦除远端 `rclone.conf`。
+- **Google Drive 持久化仓库与全流程闭环（`rclone` 零额外费用方案）**：
+  - 支持在绑定网盘时选择 `完整读写 (drive)`（可读取用户手动上传至网盘的权重）或 `最小权限 (drive.file)`，令牌存入 Windows 凭据管理器。
+  - 模型库新增 **「☁ 扫云盘」** 一键扫描并导入 Google 云端硬盘中的 LLM / 图片 / 视频权重目录（支持纯云盘 `gdrive://` 来源，无需依赖 Hugging Face）。
+  - 连接显卡后自动从 Google Drive 下载并完成安装配置：LLM 自动识别单文件/分片 GGUF 与 `mmproj` 并执行 `8080/health` 校验；ComfyUI 自动安装 `imageio-ffmpeg`、生成 `extra_model_paths.yaml` 并智能符号链接归位各类权重子目录，等待 `8188` 端口就绪。
+  - 图片/视频生成作品采用 15 秒本地零请求变更检测 + `--min-age 3s` 防半截文件上传自动增量回传至 `comfy_outputs/`；控制台实时展示已上传作品数与最新文件名，并提供「☁ 立即同步」与「📂 打开云盘作品」快捷入口，关机前强制刷盘并擦除远端 `rclone.conf`。
 
 ### Changed & Fixed
 - **性能优化**：
