@@ -1,7 +1,7 @@
 import { esc } from "../app.js";
 
 export function renderAccountsView(root, ctx) {
-  const { store, invoke, showToast, openModal, closeModal } = ctx;
+  const { store, invoke, showToast, copyText, openModal, closeModal } = ctx;
   const cfg = store.config;
   const totalBalance = cfg.accounts.reduce((acc, a) => acc + (a.balanceCcu || 0), 0);
 
@@ -77,16 +77,30 @@ export function renderAccountsView(root, ctx) {
   };
 
   root.querySelector("#a-add-btn").onclick = () => {
+    let currentAuthUrl = "";
     openModal(
       `
       <div class="card-title">连接 Google 官方 Colab CLI 账号</div>
-      <div class="card-sub mt-6">使用 Google 官方开源的 <code>google-colab-cli</code> 完成浏览器登录、算力余额查询、GPU/CPU 申卡与 SSH 端口转发（不再受个人项目 Colab Private API 403 限制）。</div>
+      <div class="card-sub mt-6">使用 Google 官方 <code>google-colab-cli</code> 在软件内完成授权登录、算力余额查询、GPU/CPU 申卡与 SSH 端口转发，无需打开命令行。</div>
 
       <div class="card mt-10" style="background:#121419">
-        <div style="font-weight:600">一键授权登录 / 同步余额（推荐）</div>
-        <div class="card-sub mt-6">若尚未登录，将自动拉起默认浏览器进入 Google 官方授权页；授权后凭据由官方 CLI 加密存入 Windows 凭据管理器。</div>
+        <div style="font-weight:600">第 1 步：拉起 Google 官方授权页</div>
+        <div class="card-sub mt-6">点击下方按钮会自动用浏览器打开 Google 官方授权页（若已登录则直接同步余额）。</div>
         <div class="col mt-8">
-          <button class="btn btn-primary" id="oa-login">🌐 拉起官方 Colab CLI 登录并同步余额</button>
+          <button class="btn btn-primary" id="oa-login">🌐 打开 Google 官方授权页（或一键同步）</button>
+        </div>
+      </div>
+
+      <div class="card mt-8 hidden" id="oa-code-box" style="background:#121419;border-color:rgba(22,119,255,0.5)">
+        <div style="font-weight:600;color:#60a5fa">第 2 步：粘贴 Google 页面显示的授权码</div>
+        <div class="card-sub mt-6">在浏览器中点击同意后，复制页面显示的 Authorization Code 粘贴到下方并提交：</div>
+        <div class="row mt-6">
+          <button class="btn btn-sm" id="oa-reopen-url">🧭 重新打开授权页</button>
+          <button class="btn btn-sm" id="oa-copy-url">📋 复制授权链接</button>
+        </div>
+        <div class="col mt-8">
+          <input id="oa-code-input" class="input" placeholder="粘贴 Google 授权码（如 4/0Axxxxxxxx...）" />
+          <button class="btn btn-primary" id="oa-code-submit">✅ 提交授权码并完成登录</button>
         </div>
       </div>
 
@@ -103,19 +117,73 @@ export function renderAccountsView(root, ctx) {
       </div>
       `,
       (card) => {
-        card.querySelector("#oa-cancel").onclick = closeModal;
-        card.querySelector("#oa-login").onclick = async () => {
-          showToast("正在通过官方 Colab CLI 验证登录（首次将拉起浏览器授权）...");
+        const loginBtn = card.querySelector("#oa-login");
+        const codeBox = card.querySelector("#oa-code-box");
+        const codeInput = card.querySelector("#oa-code-input");
+        const submitBtn = card.querySelector("#oa-code-submit");
+
+        card.querySelector("#oa-cancel").onclick = () => {
+          invoke("cancel_colab_cli_auth").catch(() => {});
+          closeModal();
+        };
+
+        card.querySelector("#oa-reopen-url").onclick = () => {
+          if (currentAuthUrl) {
+            invoke("open_external_url", { url: currentAuthUrl }).catch((e) =>
+              showToast(String(e), "err")
+            );
+          }
+        };
+
+        card.querySelector("#oa-copy-url").onclick = () => {
+          if (currentAuthUrl) copyText(currentAuthUrl, "已复制授权链接");
+        };
+
+        loginBtn.onclick = async () => {
+          loginBtn.disabled = true;
+          loginBtn.textContent = "⏳ 正在准备 Google 官方授权页...";
           try {
-            const acc = await invoke("add_google_account_oauth", {
-              clientId: null,
-              clientSecret: null,
-            });
+            const res = await invoke("start_colab_cli_auth");
+            if (res.status === "authenticated" && res.account) {
+              showToast(`官方 CLI 已登录：余额 ${res.account.balanceCcu.toFixed(1)} 点`);
+              closeModal();
+            } else if (res.status === "needs_code" && res.authUrl) {
+              currentAuthUrl = res.authUrl;
+              codeBox.classList.remove("hidden");
+              showToast("已自动打开 Google 授权页，请复制授权码粘贴到弹窗中");
+              setTimeout(() => codeInput.focus(), 50);
+            }
+          } catch (e) {
+            showToast(String(e), "err");
+          } finally {
+            loginBtn.disabled = false;
+            loginBtn.textContent = "🌐 重新打开 Google 官方授权页";
+          }
+        };
+
+        async function doSubmitCode() {
+          const code = codeInput.value.trim();
+          if (!code) {
+            showToast("请先粘贴 Google 页面显示的授权码", "err");
+            return;
+          }
+          submitBtn.disabled = true;
+          submitBtn.textContent = "⏳ 正在验证授权码并同步余额...";
+          try {
+            const acc = await invoke("submit_colab_cli_auth_code", { code });
             showToast(`官方 CLI 登录成功：余额 ${acc.balanceCcu.toFixed(1)} 点`);
             closeModal();
           } catch (e) {
             showToast(String(e), "err");
+          } finally {
+            submitBtn.disabled = false;
+            submitBtn.textContent = "✅ 提交授权码并完成登录";
           }
+        }
+
+        submitBtn.onclick = doSubmitCode;
+        codeInput.onkeydown = (e) => {
+          if (e.key === "Enter") doSubmitCode();
         };
 
         card.querySelector("#imp-save").onclick = async () => {

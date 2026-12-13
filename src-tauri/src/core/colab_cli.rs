@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::oneshot;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -38,6 +39,27 @@ pub struct CliUsageInfo {
     pub balance_ccu: f64,
     pub usage_rate_per_hour: f64,
     pub active_assignments: u32,
+}
+
+pub struct PendingCliAuth {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_rx: oneshot::Receiver<String>,
+    stderr_rx: oneshot::Receiver<String>,
+}
+
+impl Drop for PendingCliAuth {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+pub enum CliAuthStart {
+    AlreadyAuthenticated(CliUsageInfo),
+    NeedsCode {
+        auth_url: String,
+        pending: PendingCliAuth,
+    },
 }
 
 pub struct CliPortForwardHandle {
@@ -77,6 +99,7 @@ fn apply_no_window(cmd: &mut Command) {
 fn apply_proxy_env(cmd: &mut Command, proxy: &ProxyConfig) {
     cmd.env("PYTHONUTF8", "1");
     cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env("NO_COLOR", "1");
     cmd.env("TERM", "dumb");
 
@@ -175,12 +198,158 @@ pub async fn check_version(proxy: &ProxyConfig) -> Result<String, ColabCliError>
 
 pub async fn fetch_usage(proxy: &ProxyConfig) -> Result<CliUsageInfo, ColabCliError> {
     let launcher = resolve_cli(proxy).await?;
-    // Allow up to 180s on first run so the user can finish Google's browser OAuth flow
-    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["usage"], 180).await?;
+    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["usage"], 45).await?;
     if code != 0 {
-        return Err(ColabCliError::Command(format_cli_err(&stdout, &stderr)));
+        let combined = format_cli_err(&stdout, &stderr);
+        if is_auth_prompt_output(&combined) {
+            return Err(ColabCliError::Command(
+                "官方 Colab CLI 尚未登录，请点击「官方 CLI 登录 / 同步」打开授权页并粘贴授权码完成登录"
+                    .to_string(),
+            ));
+        }
+        return Err(ColabCliError::Command(combined));
     }
     parse_usage_output(&stdout)
+}
+
+/// Starts an interactive `colab usage` process for in-app OAuth login:
+/// - If already logged in, returns `AlreadyAuthenticated(usage)` immediately.
+/// - If Google auth is needed, captures the exact OAuth URL from stderr and keeps the
+///   child process alive waiting for `submit_cli_auth_code`.
+pub async fn start_interactive_auth(proxy: &ProxyConfig) -> Result<CliAuthStart, ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let mut cmd = Command::new(&launcher.program);
+    cmd.args(&launcher.prefix_args);
+    cmd.args(["usage"]);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    apply_proxy_env(&mut cmd, proxy);
+    apply_no_window(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ColabCliError::Command("无法打开 colab CLI 标准输入".to_string()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ColabCliError::Command("无法打开 colab CLI 标准输出".to_string()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ColabCliError::Command("无法打开 colab CLI 标准错误".to_string()))?;
+
+    let (stdout_tx, stdout_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stdout.read_to_string(&mut buf).await;
+        let _ = stdout_tx.send(buf);
+    });
+
+    let mut reader = BufReader::new(stderr).lines();
+    let mut stderr_acc = String::new();
+
+    let scan_res = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Ok(Some(line)) = reader.next_line().await {
+            stderr_acc.push_str(&line);
+            stderr_acc.push('\n');
+            if let Some(url) = extract_auth_url(&line) {
+                return Some(url);
+            }
+        }
+        None
+    })
+    .await;
+
+    match scan_res {
+        Ok(Some(auth_url)) => {
+            let (stderr_tx, stderr_rx) = oneshot::channel();
+            tokio::spawn(async move {
+                while let Ok(Some(line)) = reader.next_line().await {
+                    stderr_acc.push_str(&line);
+                    stderr_acc.push('\n');
+                }
+                let _ = stderr_tx.send(stderr_acc);
+            });
+            Ok(CliAuthStart::NeedsCode {
+                auth_url,
+                pending: PendingCliAuth {
+                    child,
+                    stdin,
+                    stdout_rx,
+                    stderr_rx,
+                },
+            })
+        }
+        Ok(None) => {
+            let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+                .await
+                .map_err(|_| ColabCliError::Timeout(15))??;
+            let stdout_str = stdout_rx.await.unwrap_or_default();
+            if status.success() {
+                let usage = parse_usage_output(&stdout_str)?;
+                Ok(CliAuthStart::AlreadyAuthenticated(usage))
+            } else {
+                Err(ColabCliError::Command(format_cli_err(
+                    &stdout_str,
+                    &stderr_acc,
+                )))
+            }
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(ColabCliError::Timeout(30))
+        }
+    }
+}
+
+/// Feeds the user's pasted Google authorization code into the waiting `colab usage` process
+/// and returns the resulting live balance & usage info.
+pub async fn complete_interactive_auth(
+    mut pending: PendingCliAuth,
+    auth_code: &str,
+) -> Result<CliUsageInfo, ColabCliError> {
+    let code = auth_code.trim();
+    if code.is_empty() {
+        return Err(ColabCliError::Command("授权码不能为空".to_string()));
+    }
+
+    pending
+        .stdin
+        .write_all(format!("{code}\n").as_bytes())
+        .await
+        .map_err(|e| ColabCliError::Command(format!("写入授权码失败（会话可能已过期，请重新点击开始登录）: {e}")))?;
+    let _ = pending.stdin.flush().await;
+    let _ = pending.stdin.shutdown().await;
+
+    let status = tokio::time::timeout(Duration::from_secs(60), pending.child.wait())
+        .await
+        .map_err(|_| ColabCliError::Timeout(60))??;
+    let stdout_str = pending.stdout_rx.await.unwrap_or_default();
+    let stderr_str = pending.stderr_rx.await.unwrap_or_default();
+
+    if !status.success() {
+        return Err(ColabCliError::Command(format_cli_err(
+            &stdout_str,
+            &stderr_str,
+        )));
+    }
+    parse_usage_output(&stdout_str)
+}
+
+pub fn extract_auth_url(line: &str) -> Option<String> {
+    line.split_whitespace()
+        .find(|tok| tok.starts_with("https://accounts.google.com/"))
+        .map(ToString::to_string)
+}
+
+fn is_auth_prompt_output(text: &str) -> bool {
+    text.contains("To authorize colab-cli")
+        || text.contains("Enter the authorization code")
+        || text.contains("EOF when reading a line")
 }
 
 pub async fn list_sessions(proxy: &ProxyConfig) -> Result<Vec<AccountAssignment>, ColabCliError> {
@@ -440,7 +609,6 @@ pub async fn start_port_forward_tunnel(
         if let Ok(Some(status)) = child.try_wait() {
             let mut err_text = String::new();
             if let Some(mut se) = child.stderr.take() {
-                use tokio::io::AsyncReadExt;
                 let _ = se.read_to_string(&mut err_text).await;
             }
             return Err(ColabCliError::Tunnel(format!(
@@ -487,21 +655,20 @@ pub fn parse_usage_output(raw: &str) -> Result<CliUsageInfo, ColabCliError> {
     let mut active: u32 = 0;
 
     for line in raw.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
-        if lower.starts_with("current balance:") {
-            let rest = trimmed.split_once(':').map(|(_, r)| r).unwrap_or("").trim();
+        let lower = line.trim().to_lowercase();
+        if let Some(pos) = lower.find("current balance:") {
+            let rest = lower[pos + "current balance:".len()..].trim();
             if let Some(num_str) = rest.split_whitespace().next() {
                 balance = num_str.parse::<f64>().ok();
             }
-        } else if lower.starts_with("usage rate:") {
-            let rest = trimmed.split_once(':').map(|(_, r)| r).unwrap_or("").trim();
+        } else if let Some(pos) = lower.find("usage rate:") {
+            let rest = lower[pos + "usage rate:".len()..].trim();
             let num_str = rest.split('/').next().unwrap_or("").trim();
             if let Ok(v) = num_str.parse::<f64>() {
                 rate = v;
             }
-        } else if lower.starts_with("active assignments:") {
-            let rest = trimmed.split_once(':').map(|(_, r)| r).unwrap_or("").trim();
+        } else if let Some(pos) = lower.find("active assignments:") {
+            let rest = lower[pos + "active assignments:".len()..].trim();
             if let Ok(v) = rest.parse::<u32>() {
                 active = v;
             }
@@ -562,7 +729,7 @@ mod tests {
 
     #[test]
     fn parses_official_colab_usage_output() {
-        let sample = "Current balance: 142.50 compute units\nUsage rate: 1.54/hr\nActive assignments: 1\n";
+        let sample = "Enter the authorization code: Current balance: 142.50 compute units\nUsage rate: 1.54/hr\nActive assignments: 1\n";
         let info = parse_usage_output(sample).expect("parse usage");
         assert!((info.balance_ccu - 142.5).abs() < 0.01);
         assert!((info.usage_rate_per_hour - 1.54).abs() < 0.01);
@@ -579,6 +746,17 @@ mod tests {
         assert_eq!(list[0].accelerator, "L4");
         assert_eq!(list[1].endpoint, "m-s-orphan");
         assert_eq!(list[1].accelerator, "A100");
+    }
+
+    #[test]
+    fn extracts_google_auth_url_and_detects_prompt() {
+        let line = "  https://accounts.google.com/o/oauth2/auth?response_type=code&state=abc  ";
+        assert_eq!(
+            extract_auth_url(line).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?response_type=code&state=abc")
+        );
+        assert!(extract_auth_url("To authorize colab-cli, visit this URL:").is_none());
+        assert!(is_auth_prompt_output("EOF when reading a line | Enter the authorization code:"));
     }
 
     #[test]

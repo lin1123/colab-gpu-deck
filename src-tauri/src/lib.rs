@@ -4,7 +4,7 @@ use crate::core::colab_api::{
     self, build_http_client, candidate_accelerators, default_burn_rate_for_gpu, is_gpu_accepted,
     next_poll_delay_secs,
 };
-use crate::core::colab_cli::{self, CliPortForwardHandle};
+use crate::core::colab_cli::{self, CliAuthStart, CliPortForwardHandle, CliUsageInfo, PendingCliAuth};
 use crate::core::gcs_store::{self, GcsBucketStats};
 use crate::core::gdrive_store::{self, GdriveDiscoveredModel, GdriveStats};
 use crate::core::hf_hub::{self, HfInspectReport, HfSearchResult};
@@ -55,7 +55,16 @@ pub struct AppState {
     pub gateway: Arc<GatewayState>,
     pub local_api_key: String,
     pub session: Arc<Mutex<Option<ActiveSessionHandle>>>,
+    pub pending_cli_auth: Mutex<Option<PendingCliAuth>>,
     http_client_cache: RwLock<Option<(String, String, reqwest::Client)>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliAuthStartResponse {
+    pub status: String,
+    pub auth_url: Option<String>,
+    pub account: Option<AccountRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -848,6 +857,112 @@ async fn delete_custom_model(
 }
 
 #[tauri::command]
+async fn start_colab_cli_auth(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CliAuthStartResponse, String> {
+    // Cancel any previous half-finished auth subprocess first
+    {
+        let mut pending = state.pending_cli_auth.lock().await;
+        pending.take();
+    }
+
+    let proxy = state.config.read().await.proxy.clone();
+    let ver = colab_cli::check_version(&proxy)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.logger.info(
+        "账号",
+        format!("检测到 Google 官方 Colab CLI（{ver}），正在发起官方授权..."),
+    );
+
+    match colab_cli::start_interactive_auth(&proxy)
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            state.logger.warn("账号", format!("启动官方 CLI 授权失败: {msg}"));
+            msg
+        })? {
+        CliAuthStart::AlreadyAuthenticated(usage) => {
+            let acc = apply_cli_usage_to_account(&app, &state, usage, true).await?;
+            state.logger.info(
+                "账号",
+                format!(
+                    "官方 Colab CLI 已登录并同步成功：剩余 {:.1} 点，当前 {} 台在线",
+                    acc.balance_ccu, acc.active_machines
+                ),
+            );
+            Ok(CliAuthStartResponse {
+                status: "authenticated".to_string(),
+                auth_url: None,
+                account: Some(acc),
+            })
+        }
+        CliAuthStart::NeedsCode { auth_url, pending } => {
+            {
+                let mut slot = state.pending_cli_auth.lock().await;
+                *slot = Some(pending);
+            }
+            if let Err(e) = app.opener().open_url(&auth_url, None::<&str>) {
+                state
+                    .logger
+                    .warn("账号", format!("自动拉起浏览器失败，请手动复制弹窗中的授权链接: {e}"));
+            } else {
+                state
+                    .logger
+                    .info("账号", "已自动打开 Google 官方授权页，请在浏览器同意后复制授权码粘贴回弹窗");
+            }
+            Ok(CliAuthStartResponse {
+                status: "needs_code".to_string(),
+                auth_url: Some(auth_url),
+                account: None,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn submit_colab_cli_auth_code(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    code: String,
+) -> Result<AccountRecord, String> {
+    let pending = {
+        let mut slot = state.pending_cli_auth.lock().await;
+        slot.take()
+    }
+    .ok_or_else(|| "当前没有等待中的授权会话，请先点击「打开 Google 授权页」重新发起".to_string())?;
+
+    state
+        .logger
+        .info("账号", "正在提交授权码给 Google 官方 Colab CLI 完成登录...");
+    let usage = colab_cli::complete_interactive_auth(pending, &code)
+        .await
+        .map_err(|e| {
+            let msg = format!("授权码验证失败，请重新点击打开授权页重试: {e}");
+            state.logger.warn("账号", &msg);
+            msg
+        })?;
+
+    let acc = apply_cli_usage_to_account(&app, &state, usage, true).await?;
+    state.logger.info(
+        "账号",
+        format!(
+            "Google 官方 Colab CLI 登录成功：剩余 {:.1} 点，当前 {} 台在线",
+            acc.balance_ccu, acc.active_machines
+        ),
+    );
+    Ok(acc)
+}
+
+#[tauri::command]
+async fn cancel_colab_cli_auth(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let mut slot = state.pending_cli_auth.lock().await;
+    slot.take();
+    Ok(())
+}
+
+#[tauri::command]
 async fn add_google_account_oauth(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -871,18 +986,10 @@ async fn add_google_account_oauth(
         .map_err(|e| e.to_string())?;
     state.logger.info(
         "账号",
-        format!("检测到 Google 官方 Colab CLI（{ver}），正在验证/拉起官方浏览器授权并同步余额..."),
+        format!("检测到 Google 官方 Colab CLI（{ver}），正在同步余额..."),
     );
 
-    let acc = sync_cli_account(&app, &state, true).await?;
-    state.logger.info(
-        "账号",
-        format!(
-            "Google 官方 Colab CLI 登录成功：剩余 {:.1} 点，当前 {} 台在线",
-            acc.balance_ccu, acc.active_machines
-        ),
-    );
-    Ok(acc)
+    sync_cli_account(&app, &state, true).await
 }
 
 #[tauri::command]
@@ -904,15 +1011,13 @@ async fn import_account_refresh_token(
     sync_cli_account(&app, &state, true).await
 }
 
-async fn sync_cli_account(
+async fn apply_cli_usage_to_account(
     app: &AppHandle,
     state: &Arc<AppState>,
+    usage: CliUsageInfo,
     persist_config: bool,
 ) -> Result<AccountRecord, String> {
     let proxy = state.config.read().await.proxy.clone();
-    let usage = colab_cli::fetch_usage(&proxy)
-        .await
-        .map_err(|e| e.to_string())?;
     let assignments = colab_cli::list_sessions(&proxy).await.unwrap_or_default();
 
     let active_count = (assignments.len() as u32).max(usage.active_assignments);
@@ -981,6 +1086,18 @@ async fn sync_cli_account(
     state.emit_config(app).await;
     state.emit_telemetry(app).await;
     Ok(updated)
+}
+
+async fn sync_cli_account(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    persist_config: bool,
+) -> Result<AccountRecord, String> {
+    let proxy = state.config.read().await.proxy.clone();
+    let usage = colab_cli::fetch_usage(&proxy)
+        .await
+        .map_err(|e| e.to_string())?;
+    apply_cli_usage_to_account(app, state, usage, persist_config).await
 }
 
 #[tauri::command]
@@ -2236,6 +2353,7 @@ pub fn run() {
         gateway: Arc::clone(&gateway),
         local_api_key,
         session: Arc::new(Mutex::new(None)),
+        pending_cli_auth: Mutex::new(None),
         http_client_cache: RwLock::new(None),
     });
 
@@ -2348,6 +2466,9 @@ pub fn run() {
             inspect_hf_repo,
             add_custom_model,
             delete_custom_model,
+            start_colab_cli_auth,
+            submit_colab_cli_auth_code,
+            cancel_colab_cli_auth,
             add_google_account_oauth,
             import_account_refresh_token,
             refresh_all_accounts,
