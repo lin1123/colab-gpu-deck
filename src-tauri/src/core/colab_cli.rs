@@ -5,6 +5,7 @@ use base64::Engine;
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -16,7 +17,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Error)]
 pub enum ColabCliError {
-    #[error("未检测到 Google 官方 colab CLI，请在终端执行 `pip install -U google-colab-cli` 安装后再试")]
+    #[error(
+        "未检测到 Google 官方 colab CLI，请在终端执行 `pip install -U google-colab-cli` 安装后再试"
+    )]
     NotInstalled,
     #[error("执行 colab CLI 失败: {0}")]
     Command(String),
@@ -33,6 +36,9 @@ pub struct ColabCliLauncher {
     pub program: String,
     pub prefix_args: Vec<String>,
 }
+
+static CLI_LAUNCHER_CACHE: OnceLock<Mutex<Option<(String, String, ColabCliLauncher)>>> =
+    OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct CliUsageInfo {
@@ -136,6 +142,7 @@ fn build_cli_command(launcher: &ColabCliLauncher, proxy: &ProxyConfig, args: &[&
     cmd.args(&launcher.prefix_args);
     cmd.args(args);
     cmd.stdin(Stdio::null());
+    cmd.kill_on_drop(true);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     apply_proxy_env(&mut cmd, proxy);
@@ -145,6 +152,17 @@ fn build_cli_command(launcher: &ColabCliLauncher, proxy: &ProxyConfig, args: &[&
 
 /// Resolves the official `google-colab-cli` launcher (`colab` on PATH, or `python -m colab_cli.cli`).
 pub async fn resolve_cli(proxy: &ProxyConfig) -> Result<ColabCliLauncher, ColabCliError> {
+    let cache = CLI_LAUNCHER_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((mode, url, launcher)) = cache.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|(mode, url, launcher)| (mode.clone(), url.clone(), launcher.clone()))
+    }) {
+        if mode == proxy.mode && url == proxy.url {
+            return Ok(launcher);
+        }
+    }
+
     let candidates: Vec<(&str, Vec<&str>)> = vec![
         ("colab", vec![]),
         ("python", vec!["-m", "colab_cli.cli"]),
@@ -162,6 +180,9 @@ pub async fn resolve_cli(proxy: &ProxyConfig) -> Result<ColabCliLauncher, ColabC
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 if text.to_lowercase().contains("version") {
+                    if let Ok(mut guard) = cache.lock() {
+                        *guard = Some((proxy.mode.clone(), proxy.url.clone(), launcher.clone()));
+                    }
                     return Ok(launcher);
                 }
             }
@@ -405,14 +426,24 @@ pub async fn create_session(
     Ok(stdout.trim().to_string())
 }
 
+fn is_session_already_gone(text: &str) -> bool {
+    let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    normalized.contains("not found")
+        || normalized.contains("no active")
+        || normalized.contains("404")
+}
+
 pub async fn stop_session(proxy: &ProxyConfig, session_name: &str) -> Result<(), ColabCliError> {
     let launcher = resolve_cli(proxy).await?;
-    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["stop", "-s", session_name], 45).await?;
+    let (code, stdout, stderr) =
+        run_cli(&launcher, proxy, &["stop", "-s", session_name], 45).await?;
     if code != 0 {
         let combined = format_cli_err(&stdout, &stderr);
-        if combined.to_lowercase().contains("not found")
-            || combined.to_lowercase().contains("no active")
-        {
+        if is_session_already_gone(&combined) {
             return Ok(());
         }
         return Err(ColabCliError::Command(combined));
@@ -603,7 +634,9 @@ pub async fn ensure_ssh_keypair(config_dir: &Path) -> Result<(PathBuf, PathBuf),
     apply_no_window(&mut cmd);
 
     let out = cmd.output().await.map_err(|e| {
-        ColabCliError::Tunnel(format!("无法调用 ssh-keygen 生成 SSH 密钥（请确认已启用 Windows OpenSSH）: {e}"))
+        ColabCliError::Tunnel(format!(
+            "无法调用 ssh-keygen 生成 SSH 密钥（请确认已启用 Windows OpenSSH）: {e}"
+        ))
     })?;
     if !out.status.success() {
         return Err(ColabCliError::Tunnel(format!(
@@ -710,7 +743,9 @@ pub async fn start_port_forward_tunnel(
     apply_no_window(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
-        ColabCliError::Tunnel(format!("无法启动本地 ssh 进程（请确认已安装 OpenSSH）: {e}"))
+        ColabCliError::Tunnel(format!(
+            "无法启动本地 ssh 进程（请确认已安装 OpenSSH）: {e}"
+        ))
     })?;
 
     // Wait up to 25 seconds for local forwarded port to start listening
@@ -862,7 +897,9 @@ mod tests {
             Some("https://accounts.google.com/o/oauth2/auth?response_type=code&state=abc")
         );
         assert!(extract_auth_url("To authorize colab-cli, visit this URL:").is_none());
-        assert!(is_auth_prompt_output("EOF when reading a line | Enter the authorization code:"));
+        assert!(is_auth_prompt_output(
+            "EOF when reading a line | Enter the authorization code:"
+        ));
     }
 
     #[test]
@@ -874,5 +911,13 @@ mod tests {
         let cmd = build_proxy_command_string(&launcher, "deck-1", Path::new("C:/keys/id_ed25519"));
         assert!(cmd.contains("-m colab_cli.cli ssh --proxy-mode -s deck-1"));
         assert!(cmd.contains("--force"));
+    }
+
+    #[test]
+    fn recognizes_wrapped_404_not_found_on_stop() {
+        let wrapped = "ColabRequestError: Failed to issue request GET https://colab.research.google.com/tun/m/unassign/m-s-1: Not \nFound";
+        assert!(is_session_already_gone(wrapped));
+        assert!(is_session_already_gone("No active sessions"));
+        assert!(!is_session_already_gone("Permission denied"));
     }
 }

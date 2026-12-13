@@ -1,6 +1,6 @@
 [package]
 name = "colab-gpu-deck"
-version = "0.1.1"
+version = "0.1.2"
 description = "Lightweight Windows GUI Deck for Google Colab GPU (Native SSH + GCS HMAC + Fixed OpenAI/Codex Gateway)"
 authors = ["Colab GPU Deck Contributors"]
 edition = "2021"

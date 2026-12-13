@@ -122,8 +122,29 @@ pub fn build_outputs_folder_url(outputs_folder_id: Option<&str>, root_folder: &s
     }
 }
 
+/// Builds a base64-encoded Google OAuth2 authorized-user JSON payload consumed by the
+/// official Google Python Drive SDK (`google.oauth2.credentials.Credentials`) on Colab runtimes.
+pub fn build_gdrive_auth_json_base64(
+    client_id: &str,
+    client_secret: &str,
+    access_token: &str,
+    refresh_token: &str,
+) -> String {
+    let mut obj = json!({
+        "token": access_token,
+        "refresh_token": refresh_token,
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "client_id": client_id.trim(),
+    });
+    if !client_secret.trim().is_empty() {
+        obj["client_secret"] = json!(client_secret.trim());
+    }
+    STANDARD.encode(obj.to_string().as_bytes())
+}
+
 /// Builds a complete `rclone.conf` for Google Drive and returns it as standard Base64
 /// so remote bash scripts can decode it directly with `chmod 600` without shell quoting issues.
+#[allow(dead_code)]
 pub fn build_rclone_conf_base64(
     client_id: &str,
     client_secret: &str,
@@ -704,6 +725,15 @@ mod tests {
             String::from_utf8(STANDARD.decode(b64_full).expect("decode")).expect("utf8");
         assert!(decoded_full.contains("scope = drive\n"));
         assert!(!decoded_full.contains("client_secret"));
+
+        let sdk_b64 = build_gdrive_auth_json_base64("cid-123", "csec-456", "acc-tok", "ref-tok");
+        let sdk_json: Value = serde_json::from_slice(&STANDARD.decode(sdk_b64).expect("decode sdk"))
+            .expect("valid json");
+        assert_eq!(sdk_json["client_id"], "cid-123");
+        assert_eq!(sdk_json["client_secret"], "csec-456");
+        assert_eq!(sdk_json["token"], "acc-tok");
+        assert_eq!(sdk_json["refresh_token"], "ref-tok");
+        assert_eq!(sdk_json["token_uri"], "https://oauth2.googleapis.com/token");
     }
 
     #[test]

@@ -62,7 +62,7 @@ pub fn build_http_client(proxy: &ProxyConfig) -> Result<Client, ColabError> {
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
-        .user_agent("ColabGPUDeck/0.1.1");
+        .user_agent("ColabGPUDeck/0.1.2");
 
     match proxy.mode.as_str() {
         "manual" if !proxy.url.trim().is_empty() => {
