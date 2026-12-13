@@ -1,0 +1,1516 @@
+pub mod core;
+
+use crate::core::colab_api::{
+    self, build_http_client, candidate_accelerators, default_burn_rate_for_gpu, is_gpu_accepted,
+    next_poll_delay_secs, AssignedRuntime, ColabError,
+};
+use crate::core::gcs_store::{self, GcsBucketStats};
+use crate::core::hf_hub::{self, HfInspectReport, HfSearchResult};
+use crate::core::integrations;
+use crate::core::logger::AppLogger;
+use crate::core::models::{
+    AccountRecord, AppConfig, ConnectionInfo, GpuPolicyConfig, LlmParamsConfig, LogEntry,
+    ModelItem, ModelKind, OAuthClientConfig, ProxyConfig, RuntimeTelemetry, SessionPhase,
+    SpeedTestResult,
+};
+use crate::core::proxy_gateway::{self, GatewayState};
+use crate::core::remote_scripts::{
+    build_comfy_bootstrap_script, build_llm_bootstrap_script, RemoteBootstrapParams,
+    TELEMETRY_PROBE_CMD,
+};
+use crate::core::ssh_tunnel::{
+    load_or_generate_ed25519, parse_telemetry_output, ActiveSshSession,
+};
+use crate::core::vault::Vault;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Instant;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_opener::OpenerExt;
+use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinHandle;
+
+pub struct ActiveSessionHandle {
+    pub account_id: String,
+    pub access_token: String,
+    pub runtime: Option<AssignedRuntime>,
+    pub ssh: Option<Arc<Mutex<ActiveSshSession>>>,
+    pub worker_task: Option<JoinHandle<()>>,
+    pub started_at: Instant,
+    pub burn_rate_per_hour: f64,
+}
+
+pub struct AppState {
+    pub vault: Arc<Vault>,
+    pub config: Arc<RwLock<AppConfig>>,
+    pub telemetry: Arc<RwLock<RuntimeTelemetry>>,
+    pub logger: Arc<AppLogger>,
+    pub gateway: Arc<GatewayState>,
+    pub local_api_key: String,
+    pub session: Arc<Mutex<Option<ActiveSessionHandle>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapPayload {
+    pub config: AppConfig,
+    pub telemetry: RuntimeTelemetry,
+    pub connection: ConnectionInfo,
+    pub logs: Vec<LogEntry>,
+}
+
+impl AppState {
+    pub fn connection_info(&self, cfg: &AppConfig) -> ConnectionInfo {
+        ConnectionInfo {
+            base_url: format!("http://127.0.0.1:{}/v1", cfg.local_gateway_port),
+            model_id: cfg.selected_model_id.clone(),
+            api_key: self.local_api_key.clone(),
+            comfy_url: "http://127.0.0.1:18488".to_string(),
+        }
+    }
+
+    async fn emit_telemetry(&self, app: &AppHandle) {
+        let snap = self.telemetry.read().await.clone();
+        let _ = app.emit("telemetry-update", snap);
+    }
+
+    async fn emit_config(&self, app: &AppHandle) {
+        let snap = self.config.read().await.clone();
+        let _ = app.emit("config-update", snap);
+    }
+}
+
+fn format_ctx_label(ctx: u32) -> String {
+    if ctx >= 1_048_576 {
+        format!("{}M", ctx / 1_048_576)
+    } else if ctx >= 1024 {
+        format!("{}K", ctx / 1024)
+    } else {
+        ctx.to_string()
+    }
+}
+
+#[tauri::command]
+async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
+    let config = state.config.read().await.clone();
+    let mut telemetry = state.telemetry.read().await.clone();
+    let metrics = state.gateway.get_metrics();
+    telemetry.latency_ms = metrics.last_latency_ms;
+    telemetry.tokens_per_sec = metrics.last_tokens_per_sec;
+    telemetry.last_prompt_tokens = metrics.last_prompt_tokens;
+    let connection = state.connection_info(&config);
+    let logs = state.logger.snapshot();
+    Ok(BootstrapPayload {
+        config,
+        telemetry,
+        connection,
+        logs,
+    })
+}
+
+#[tauri::command]
+async fn get_telemetry(state: State<'_, Arc<AppState>>) -> Result<RuntimeTelemetry, String> {
+    let mut telemetry = state.telemetry.read().await.clone();
+    let metrics = state.gateway.get_metrics();
+    telemetry.latency_ms = metrics.last_latency_ms;
+    telemetry.tokens_per_sec = metrics.last_tokens_per_sec;
+    telemetry.last_prompt_tokens = metrics.last_prompt_tokens;
+    Ok(telemetry)
+}
+
+#[tauri::command]
+async fn set_mode_and_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mode: ModelKind,
+    model_id: Option<String>,
+) -> Result<BootstrapPayload, String> {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.selected_mode = mode;
+        if let Some(mid) = model_id.filter(|s| !s.is_empty()) {
+            cfg.selected_model_id = mid;
+        } else if !cfg
+            .models
+            .iter()
+            .any(|m| m.id == cfg.selected_model_id && m.kind == mode)
+        {
+            if let Some(first) = cfg.models.iter().find(|m| m.kind == mode) {
+                cfg.selected_model_id = first.id.clone();
+            }
+        }
+        state.gateway.set_model_id(cfg.selected_model_id.clone());
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存配置失败: {e}"))?;
+    }
+    state.emit_config(&app).await;
+    get_bootstrap_state(state).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSettingsPayload {
+    pub gpu_policy: GpuPolicyConfig,
+    pub llm_params: LlmParamsConfig,
+    pub gcs_enable_cache: bool,
+    pub proxy: ProxyConfig,
+    pub oauth: OAuthClientConfig,
+    pub workbuddy_config_path: String,
+    pub ssh_engine: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveGcsPayload {
+    pub bucket: String,
+    pub endpoint: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+#[tauri::command]
+async fn save_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    payload: SaveSettingsPayload,
+) -> Result<AppConfig, String> {
+    let updated = {
+        let mut cfg = state.config.write().await;
+        cfg.gpu_policy = payload.gpu_policy;
+        cfg.llm_params = payload.llm_params;
+        cfg.gcs.enable_cache = payload.gcs_enable_cache;
+        cfg.proxy = payload.proxy;
+        cfg.oauth = payload.oauth;
+        cfg.workbuddy_config_path = payload.workbuddy_config_path;
+        cfg.ssh_engine = payload.ssh_engine;
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存设置失败: {e}"))?;
+        cfg.clone()
+    };
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.ctx_active_label = format_ctx_label(updated.llm_params.context_size);
+        tel.supports_vision = updated.llm_params.enable_vision;
+    }
+    state.logger.info("系统", "配置已保存并生效");
+    state.emit_config(&app).await;
+    state.emit_telemetry(&app).await;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn save_gcs_warehouse(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    payload: SaveGcsPayload,
+) -> Result<GcsBucketStats, String> {
+    let proxy = state.config.read().await.proxy.clone();
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+
+    let ep = if payload.endpoint.trim().is_empty() {
+        "https://storage.googleapis.com".to_string()
+    } else {
+        payload.endpoint.trim().to_string()
+    };
+    let reg = if payload.region.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        payload.region.trim().to_string()
+    };
+
+    let stats = gcs_store::fetch_bucket_stats(
+        &client,
+        &ep,
+        &payload.bucket,
+        &reg,
+        &payload.access_key,
+        &payload.secret_key,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    state
+        .vault
+        .set_gcs_hmac(payload.access_key.trim(), payload.secret_key.trim())
+        .map_err(|e| format!("保存 GCS HMAC 密钥失败: {e}"))?;
+
+    {
+        let mut cfg = state.config.write().await;
+        cfg.gcs.bucket = stats.bucket.clone();
+        cfg.gcs.endpoint = ep;
+        cfg.gcs.region = reg;
+        cfg.gcs.cached_count = stats.cached_count;
+        cfg.gcs.cached_size_gb = stats.total_size_gb;
+        cfg.gcs.hmac_configured = true;
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存配置失败: {e}"))?;
+    }
+
+    state.logger.info(
+        "GCS",
+        format!(
+            "已连接仓库 {}（已存 {} 个模型，占用 {:.1}GB）",
+            stats.bucket, stats.cached_count, stats.total_size_gb
+        ),
+    );
+    state.emit_config(&app).await;
+    Ok(stats)
+}
+
+#[tauri::command]
+async fn refresh_gcs_stats(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<GcsBucketStats, String> {
+    let (gcs_cfg, proxy) = {
+        let cfg = state.config.read().await;
+        (cfg.gcs.clone(), cfg.proxy.clone())
+    };
+    let (ak, sk) = state
+        .vault
+        .get_gcs_hmac()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "尚未配置 GCS HMAC 密钥，请点击「换仓库」完成配置".to_string())?;
+
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let stats = gcs_store::fetch_bucket_stats(
+        &client,
+        &gcs_cfg.endpoint,
+        &gcs_cfg.bucket,
+        &gcs_cfg.region,
+        &ak,
+        &sk,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    {
+        let mut cfg = state.config.write().await;
+        cfg.gcs.cached_count = stats.cached_count;
+        cfg.gcs.cached_size_gb = stats.total_size_gb;
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存配置失败: {e}"))?;
+    }
+    state.logger.info(
+        "GCS",
+        format!(
+            "仓库刷新完成：{}（{} 个模型 / {:.1}GB）",
+            stats.bucket, stats.cached_count, stats.total_size_gb
+        ),
+    );
+    state.emit_config(&app).await;
+    Ok(stats)
+}
+
+#[tauri::command]
+async fn save_hf_token(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    token: String,
+) -> Result<String, String> {
+    let proxy = state.config.read().await.proxy.clone();
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let username = hf_hub::verify_token(&client, &token)
+        .await
+        .map_err(|e| format!("HF Token 验证失败: {e}"))?;
+
+    state
+        .vault
+        .set_hf_token(token.trim())
+        .map_err(|e| format!("保存 HF Token 失败: {e}"))?;
+    {
+        let mut cfg = state.config.write().await;
+        cfg.hf_token_configured = true;
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存配置失败: {e}"))?;
+    }
+    state
+        .logger
+        .info("模型库", format!("Hugging Face Token 已验证 ({username})"));
+    state.emit_config(&app).await;
+    Ok(username)
+}
+
+#[tauri::command]
+async fn search_hf_models(
+    state: State<'_, Arc<AppState>>,
+    kind: ModelKind,
+    query: String,
+    uncensored_only: bool,
+    tag: Option<String>,
+) -> Result<Vec<HfSearchResult>, String> {
+    let proxy = state.config.read().await.proxy.clone();
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let hf_token = state.vault.get_hf_token().ok().flatten();
+    hf_hub::search_models(
+        &client,
+        hf_token.as_deref(),
+        kind,
+        &query,
+        uncensored_only,
+        tag.as_deref(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_hf_repo(
+    state: State<'_, Arc<AppState>>,
+    repo_id: String,
+    kind: ModelKind,
+) -> Result<HfInspectReport, String> {
+    let (proxy, llm_params) = {
+        let cfg = state.config.read().await;
+        (cfg.proxy.clone(), cfg.llm_params.clone())
+    };
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let hf_token = state.vault.get_hf_token().ok().flatten();
+    hf_hub::inspect_repo(
+        &client,
+        hf_token.as_deref(),
+        &repo_id,
+        kind,
+        llm_params.context_size,
+        llm_params.enable_vision,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_custom_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    model: ModelItem,
+) -> Result<Vec<ModelItem>, String> {
+    let models = {
+        let mut cfg = state.config.write().await;
+        if let Some(existing) = cfg.models.iter_mut().find(|m| m.id == model.id) {
+            *existing = model.clone();
+        } else {
+            cfg.models.push(model.clone());
+        }
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存模型库失败: {e}"))?;
+        cfg.models.clone()
+    };
+    state
+        .logger
+        .info("模型库", format!("已添加模型：{} ({})", model.name, model.hf_repo));
+    state.emit_config(&app).await;
+    Ok(models)
+}
+
+#[tauri::command]
+async fn delete_custom_model(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    model_id: String,
+) -> Result<Vec<ModelItem>, String> {
+    let models = {
+        let mut cfg = state.config.write().await;
+        cfg.models.retain(|m| m.id != model_id || m.builtin);
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存模型库失败: {e}"))?;
+        cfg.models.clone()
+    };
+    state.emit_config(&app).await;
+    Ok(models)
+}
+
+#[tauri::command]
+async fn add_google_account_oauth(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+) -> Result<AccountRecord, String> {
+    let (cid, csec, proxy) = {
+        let mut cfg = state.config.write().await;
+        if let Some(id) = client_id.filter(|s| !s.trim().is_empty()) {
+            cfg.oauth.client_id = id.trim().to_string();
+        }
+        if let Some(sec) = client_secret {
+            if !sec.trim().is_empty() {
+                cfg.oauth.client_secret = sec.trim().to_string();
+            }
+        }
+        let _ = state.vault.save_config(&cfg);
+        (
+            cfg.oauth.client_id.clone(),
+            cfg.oauth.client_secret.clone(),
+            cfg.proxy.clone(),
+        )
+    };
+
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let app_clone = app.clone();
+    state
+        .logger
+        .info("账号", "正在拉起系统浏览器进行 Google OAuth2 授权...");
+
+    let bundle = colab_api::run_oauth_pkce_flow(&client, &cid, &csec, |url| {
+        app_clone
+            .opener()
+            .open_url(url, None::<&str>)
+            .map_err(|e| format!("无法打开浏览器: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let refresh_token = bundle.refresh_token.ok_or_else(|| {
+        "Google 未返回 refresh_token，请在授权页重新勾选同意权限或移除旧授权后重试".to_string()
+    })?;
+
+    upsert_account_and_sync(&app, &state, bundle.email, refresh_token, Some(bundle.access_token))
+        .await
+}
+
+#[tauri::command]
+async fn import_account_refresh_token(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    email: String,
+    refresh_token: String,
+) -> Result<AccountRecord, String> {
+    let email_clean = email.trim().to_string();
+    if email_clean.is_empty() || refresh_token.trim().is_empty() {
+        return Err("邮箱与 Refresh Token 均不能为空".to_string());
+    }
+    upsert_account_and_sync(&app, &state, email_clean, refresh_token.trim().to_string(), None).await
+}
+
+async fn upsert_account_and_sync(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    email: String,
+    refresh_token: String,
+    access_token_opt: Option<String>,
+) -> Result<AccountRecord, String> {
+    let account_id = {
+        let mut cfg = state.config.write().await;
+        if let Some(existing) = cfg.accounts.iter().find(|a| a.email == email) {
+            existing.id.clone()
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            let is_first = cfg.accounts.is_empty();
+            cfg.accounts.push(AccountRecord {
+                id: id.clone(),
+                email: email.clone(),
+                is_active: is_first,
+                balance_ccu: 0.0,
+                burn_rate_per_hour: 0.0,
+                active_machines: 0,
+                assignments: Vec::new(),
+                last_synced_at: None,
+            });
+            state
+                .vault
+                .save_config(&cfg)
+                .map_err(|e| format!("保存账号失败: {e}"))?;
+            id
+        }
+    };
+
+    state
+        .vault
+        .set_account_refresh_token(&account_id, &refresh_token)
+        .map_err(|e| format!("写入 Windows 凭据管理器失败: {e}"))?;
+
+    state
+        .logger
+        .info("账号", format!("账号 {email} 已存入保险箱，正在同步余额与实例..."));
+
+    // Attempt immediate sync; if OAuth client_id is not set yet during manual import, still succeed gracefully
+    let _ = sync_single_account(state, &account_id, access_token_opt).await;
+    state.emit_config(app).await;
+
+    let cfg = state.config.read().await;
+    cfg.accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .cloned()
+        .ok_or_else(|| "账号写入后未找到".to_string())
+}
+
+async fn sync_single_account(
+    state: &Arc<AppState>,
+    account_id: &str,
+    prefetched_access_token: Option<String>,
+) -> Result<(), String> {
+    let (oauth, proxy) = {
+        let cfg = state.config.read().await;
+        (cfg.oauth.clone(), cfg.proxy.clone())
+    };
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let access_token = if let Some(tok) = prefetched_access_token {
+        tok
+    } else {
+        let rt = state
+            .vault
+            .get_account_refresh_token(account_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "未找到该账号的 Refresh Token".to_string())?;
+        colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    let info = colab_api::fetch_user_info(&client, &access_token)
+        .await
+        .map_err(|e| e.to_string())?;
+    let assignments = colab_api::list_assignments(&client, &access_token)
+        .await
+        .unwrap_or_default();
+
+    let total_burn: f64 = assignments.iter().map(|a| a.burn_rate_per_hour).sum();
+    let active_count = assignments.len() as u32;
+
+    let mut cfg = state.config.write().await;
+    if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+        acc.balance_ccu = (info.balance_ccu * 10.0).round() / 10.0;
+        acc.burn_rate_per_hour = (total_burn * 100.0).round() / 100.0;
+        acc.active_machines = active_count;
+        acc.assignments = assignments;
+        acc.last_synced_at = Some(Utc::now());
+        if acc.is_active {
+            let mut tel = state.telemetry.write().await;
+            tel.account_balance_ccu = acc.balance_ccu;
+            if tel.burn_rate_per_hour > 0.01 {
+                tel.remaining_hours = (acc.balance_ccu / tel.burn_rate_per_hour).floor();
+            }
+        }
+    }
+    let _ = state.vault.save_config(&cfg);
+    Ok(())
+}
+
+#[tauri::command]
+async fn refresh_all_accounts(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<AccountRecord>, String> {
+    let ids: Vec<String> = state
+        .config
+        .read()
+        .await
+        .accounts
+        .iter()
+        .map(|a| a.id.clone())
+        .collect();
+
+    for id in ids {
+        if let Err(e) = sync_single_account(&state, &id, None).await {
+            state
+                .logger
+                .warn("账号", format!("刷新账号 {id} 失败: {e}"));
+        }
+    }
+    state.emit_config(&app).await;
+    state.emit_telemetry(&app).await;
+    Ok(state.config.read().await.accounts.clone())
+}
+
+#[tauri::command]
+async fn switch_active_account(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+) -> Result<Vec<AccountRecord>, String> {
+    let accounts = {
+        let mut cfg = state.config.write().await;
+        for acc in &mut cfg.accounts {
+            acc.is_active = acc.id == account_id;
+        }
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存配置失败: {e}"))?;
+        cfg.accounts.clone()
+    };
+    if let Some(active) = accounts.iter().find(|a| a.is_active) {
+        state
+            .logger
+            .info("账号", format!("已切换当前使用账号为 {}", active.email));
+        let mut tel = state.telemetry.write().await;
+        tel.account_balance_ccu = active.balance_ccu;
+    }
+    state.emit_config(&app).await;
+    state.emit_telemetry(&app).await;
+    Ok(accounts)
+}
+
+#[tauri::command]
+async fn stop_account_machines(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+) -> Result<String, String> {
+    let (oauth, proxy, assignments, email) = {
+        let cfg = state.config.read().await;
+        let acc = cfg
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| "账号不存在".to_string())?;
+        (
+            cfg.oauth.clone(),
+            cfg.proxy.clone(),
+            acc.assignments.clone(),
+            acc.email.clone(),
+        )
+    };
+
+    let rt = state
+        .vault
+        .get_account_refresh_token(&account_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "未找到该账号凭证".to_string())?;
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let access_token =
+        colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
+            .await
+            .map_err(|e| e.to_string())?;
+
+    // Fetch live assignments in case local list is stale
+    let live = colab_api::list_assignments(&client, &access_token)
+        .await
+        .unwrap_or(assignments);
+    let mut stopped = 0_u32;
+    for item in &live {
+        if colab_api::unassign_runtime(&client, &access_token, &item.endpoint)
+            .await
+            .is_ok()
+        {
+            stopped += 1;
+        }
+    }
+
+    // If this account owns the active local session, tear down tunnel too
+    let is_current_session = {
+        let sess = state.session.lock().await;
+        sess.as_ref()
+            .map(|s| s.account_id == account_id)
+            .unwrap_or(false)
+    };
+    if is_current_session {
+        teardown_local_session(&app, &state).await;
+    }
+
+    let _ = sync_single_account(&state, &account_id, Some(access_token)).await;
+    let msg = format!("已关停 {email} 下 {stopped} 台计费机器");
+    state.logger.info("账号", &msg);
+    state.emit_config(&app).await;
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn delete_account(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    account_id: String,
+) -> Result<Vec<AccountRecord>, String> {
+    let _ = state.vault.delete_account_refresh_token(&account_id);
+    let accounts = {
+        let mut cfg = state.config.write().await;
+        cfg.accounts.retain(|a| a.id != account_id);
+        if !cfg.accounts.iter().any(|a| a.is_active) {
+            if let Some(first) = cfg.accounts.first_mut() {
+                first.is_active = true;
+            }
+        }
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存配置失败: {e}"))?;
+        cfg.accounts.clone()
+    };
+    state.logger.info("账号", "已从保险箱移除账号及凭据");
+    state.emit_config(&app).await;
+    Ok(accounts)
+}
+
+#[tauri::command]
+async fn start_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    {
+        let sess = state.session.lock().await;
+        if sess.is_some() {
+            return Err("当前已有任务运行或正在抢卡中，请先停止后再启动".to_string());
+        }
+    }
+
+    let cfg = state.config.read().await.clone();
+    let active_acc = cfg
+        .accounts
+        .iter()
+        .find(|a| a.is_active)
+        .cloned()
+        .ok_or_else(|| "请先在「账号」页添加并启用一个 Google 账号".to_string())?;
+    let selected_model = cfg
+        .models
+        .iter()
+        .find(|m| m.id == cfg.selected_model_id)
+        .cloned()
+        .ok_or_else(|| "请先选择一个有效模型".to_string())?;
+
+    let refresh_token = state
+        .vault
+        .get_account_refresh_token(&active_acc.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "当前账号缺少 OAuth Refresh Token，请重新登录".to_string())?;
+
+    let client = build_http_client(&cfg.proxy).map_err(|e| e.to_string())?;
+    let access_token = colab_api::refresh_access_token(
+        &client,
+        &cfg.oauth.client_id,
+        &cfg.oauth.client_secret,
+        &refresh_token,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let state_arc = Arc::clone(&state);
+    let app_clone = app.clone();
+    let account_id = active_acc.id.clone();
+    let token_for_worker = access_token.clone();
+
+    let worker = tokio::spawn(async move {
+        run_provision_and_monitor_loop(
+            app_clone,
+            state_arc,
+            account_id,
+            token_for_worker,
+            selected_model,
+        )
+        .await;
+    });
+
+    {
+        let mut sess = state.session.lock().await;
+        *sess = Some(ActiveSessionHandle {
+            account_id: active_acc.id,
+            access_token,
+            runtime: None,
+            ssh: None,
+            worker_task: Some(worker),
+            started_at: Instant::now(),
+            burn_rate_per_hour: 0.0,
+        });
+    }
+
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.phase = SessionPhase::PollingGpu;
+        tel.status_title = "温和巡逻抢卡中...".to_string();
+        tel.status_subtitle = "按分卡策略自动规避 503 风控与 40GB 盲盒".to_string();
+    }
+    state.emit_telemetry(&app).await;
+    Ok("已启动自动抢卡与部署流水线".to_string())
+}
+
+async fn run_provision_and_monitor_loop(
+    app: AppHandle,
+    state: Arc<AppState>,
+    account_id: String,
+    access_token: String,
+    model: ModelItem,
+) {
+    let cfg = state.config.read().await.clone();
+    let client = match build_http_client(&cfg.proxy) {
+        Ok(c) => c,
+        Err(e) => {
+            state.logger.error("抢卡", format!("HTTP 客户端初始化失败: {e}"));
+            return;
+        }
+    };
+
+    let candidates = candidate_accelerators(model.kind, &cfg.gpu_policy);
+    state.logger.info(
+        "抢卡",
+        format!(
+            "开始为模型 [{}] 巡逻抢卡，队列: {:?}",
+            model.name, candidates
+        ),
+    );
+
+    let keypair = {
+        let existing = state.vault.get_ssh_private_key().ok().flatten();
+        match load_or_generate_ed25519(existing.as_deref()) {
+            Ok(kp) => {
+                if existing.is_none() {
+                    let _ = state.vault.set_ssh_private_key(&kp.private_pem);
+                }
+                kp
+            }
+            Err(e) => {
+                state.logger.error("SSH", format!("生成 Ed25519 密钥失败: {e}"));
+                return;
+            }
+        }
+    };
+
+    let mut consecutive_503 = 0_u32;
+    let mut round = 0_u32;
+    let mut established: Option<(AssignedRuntime, ActiveSshSession, String, u64)> = None;
+
+    while established.is_none() {
+        round += 1;
+        for acc in &candidates {
+            state
+                .logger
+                .info("抢卡", format!("第 {round} 轮尝试申请 {acc} 实例..."));
+            match colab_api::assign_runtime(&client, &access_token, acc).await {
+                Ok(rt) => {
+                    consecutive_503 = 0;
+                    state.logger.info(
+                        "SSH",
+                        format!("已分配实例 {} ({})，正在建立纯 Rust 原生 SSH 隧道...", rt.endpoint, rt.accelerator),
+                    );
+                    {
+                        let mut tel = state.telemetry.write().await;
+                        tel.phase = SessionPhase::ConnectingSsh;
+                        tel.status_title = "建立原生 SSH 隧道...".to_string();
+                        tel.status_subtitle = format!("正在连接 {} 并校验显卡显存", rt.endpoint);
+                        tel.active_endpoint = Some(rt.endpoint.clone());
+                    }
+                    state.emit_telemetry(&app).await;
+
+                    match ActiveSshSession::connect_over_colab_ws(
+                        &rt.ssh_ws_url,
+                        &access_token,
+                        &rt.proxy_token,
+                        "root",
+                        Arc::clone(&keypair.private_key),
+                    )
+                    .await
+                    {
+                        Ok(ssh_sess) => {
+                            // Anti-blind-box GPU verification via nvidia-smi
+                            let probe = ssh_sess
+                                .exec_command(TELEMETRY_PROBE_CMD)
+                                .await
+                                .map(|(out, _)| parse_telemetry_output(&out));
+                            match probe {
+                                Ok(parsed) => {
+                                    if let Err(reason) = is_gpu_accepted(
+                                        model.kind,
+                                        &cfg.gpu_policy,
+                                        &parsed.gpu_name,
+                                        parsed.vram_total_mib,
+                                    ) {
+                                        state.logger.warn("抢卡", &reason);
+                                        ssh_sess.shutdown();
+                                        let _ = colab_api::unassign_runtime(
+                                            &client,
+                                            &access_token,
+                                            &rt.endpoint,
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                    state.logger.info(
+                                        "抢卡",
+                                        format!(
+                                            "验卡通过：{} ({:.1}GB VRAM)",
+                                            parsed.gpu_name,
+                                            parsed.vram_total_mib as f64 / 1024.0
+                                        ),
+                                    );
+                                    established = Some((
+                                        rt,
+                                        ssh_sess,
+                                        parsed.gpu_name,
+                                        parsed.vram_total_mib,
+                                    ));
+                                    break;
+                                }
+                                Err(e) => {
+                                    state.logger.warn("SSH", format!("验卡探针失败: {e}"));
+                                    ssh_sess.shutdown();
+                                    let _ = colab_api::unassign_runtime(
+                                        &client,
+                                        &access_token,
+                                        &rt.endpoint,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            state
+                                .logger
+                                .warn("SSH", format!("原生 SSH 握手失败，释放实例后重试: {e}"));
+                            let _ = colab_api::unassign_runtime(
+                                &client,
+                                &access_token,
+                                &rt.endpoint,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Err(ColabError::Backoff { status, .. }) => {
+                    consecutive_503 += 1;
+                    state.logger.warn(
+                        "抢卡",
+                        format!("触发 Google 限流/缺卡 (HTTP {status})，执行指数退避防风控"),
+                    );
+                }
+                Err(e) => {
+                    state
+                        .logger
+                        .warn("抢卡", format!("申请 {acc} 暂未成功: {e}"));
+                }
+            }
+        }
+
+        if established.is_none() {
+            let delay = next_poll_delay_secs(cfg.gpu_policy.poll_interval_secs, consecutive_503);
+            state
+                .logger
+                .info("抢卡", format!("本轮未命中目标大卡，温和等待 {delay} 秒后继续巡逻..."));
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        }
+    }
+
+    let Some((runtime, mut ssh_sess, gpu_name, vram_mib)) = established else {
+        return;
+    };
+
+    // Deploy remote inference engine (llama-server or ComfyUI)
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.phase = SessionPhase::DeployingModel;
+        tel.gpu_name = gpu_name.clone();
+        tel.vram_total_gb = ((vram_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+        tel.status_title = "模型部署中（GCS 秒装 / HF 拉取）...".to_string();
+        tel.status_subtitle = format!("正在远端启动 {}", model.name);
+    }
+    state.emit_telemetry(&app).await;
+
+    let hf_token = state.vault.get_hf_token().ok().flatten();
+    let gcs_hmac = state.vault.get_gcs_hmac().ok().flatten();
+    let script = {
+        let params = RemoteBootstrapParams {
+            model: &model,
+            llm_params: &cfg.llm_params,
+            gcs: &cfg.gcs,
+            hf_token: hf_token.as_deref(),
+            gcs_hmac: gcs_hmac
+                .as_ref()
+                .map(|(a, s)| (a.as_str(), s.as_str())),
+        };
+        match model.kind {
+            ModelKind::Llm => build_llm_bootstrap_script(&params),
+            ModelKind::Image | ModelKind::Video => build_comfy_bootstrap_script(&params),
+        }
+    };
+
+    state.logger.info("远端部署", "正在通过原生 SSH 下发模型启动脚本...");
+    match ssh_sess.exec_command(&script).await {
+        Ok((out, code)) => {
+            state
+                .logger
+                .info("远端部署", format!("远端引导完成 (exit={code})"));
+            if !out.trim().is_empty() {
+                for line in out.lines().rev().take(4) {
+                    state.logger.info("远端部署", line.trim());
+                }
+            }
+        }
+        Err(e) => {
+            state.logger.error("远端部署", format!("执行远端引导脚本失败: {e}"));
+        }
+    }
+
+    // Start local TCP port forward into the fixed gateway / ComfyUI port
+    let (remote_port, bind_port) = match model.kind {
+        ModelKind::Llm => (8080_u32, 0_u16),
+        ModelKind::Image | ModelKind::Video => (8188_u32, 18488_u16),
+    };
+    match ssh_sess
+        .start_local_forward(bind_port, "127.0.0.1".to_string(), remote_port)
+        .await
+    {
+        Ok(local_port) => {
+            if model.kind == ModelKind::Llm {
+                state
+                    .gateway
+                    .set_upstream(Some(format!("http://127.0.0.1:{local_port}")), Some(model.id.clone()));
+                state.logger.info(
+                    "网关",
+                    format!(
+                        "隧道已接通：127.0.0.1:{} -> 原生 SSH -> 远端 8080，固定地址 http://127.0.0.1:{}/v1 已就绪",
+                        local_port, cfg.local_gateway_port
+                    ),
+                );
+            } else {
+                state.logger.info(
+                    "网关",
+                    format!("ComfyUI 已通过原生 SSH 映射到本地 http://127.0.0.1:{local_port}"),
+                );
+            }
+        }
+        Err(e) => {
+            state.logger.error("SSH", format!("本地端口转发失败: {e}"));
+        }
+    }
+
+    let burn_rate = default_burn_rate_for_gpu(&gpu_name);
+    let ssh_arc = Arc::new(Mutex::new(ssh_sess));
+    {
+        let mut sess = state.session.lock().await;
+        if let Some(handle) = sess.as_mut() {
+            handle.runtime = Some(runtime.clone());
+            handle.ssh = Some(Arc::clone(&ssh_arc));
+            handle.burn_rate_per_hour = burn_rate;
+            handle.started_at = Instant::now();
+        }
+    }
+
+    // Mark Online
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.phase = SessionPhase::Online;
+        tel.status_title = match model.kind {
+            ModelKind::Llm => "写代码在线".to_string(),
+            ModelKind::Image => "画图引擎在线".to_string(),
+            ModelKind::Video => "视频引擎在线".to_string(),
+        };
+        tel.status_subtitle = match model.kind {
+            ModelKind::Llm => "写代码大脑在线（可直接用 Codex / WorkBuddy）".to_string(),
+            _ => "ComfyUI 云端大卡在线（本地 http://127.0.0.1:18488）".to_string(),
+        };
+        tel.burn_rate_per_hour = burn_rate;
+        tel.model_spec = format!(
+            "{} · {:.1}GB",
+            model.selected_quant.as_deref().unwrap_or("BF16"),
+            model.est_size_gb
+        );
+        tel.ctx_active_label = format_ctx_label(cfg.llm_params.context_size);
+        tel.param_label = model
+            .param_label
+            .clone()
+            .unwrap_or_else(|| "开源权重".to_string());
+        tel.supports_vision = cfg.llm_params.enable_vision;
+        tel.comfy_url = if model.kind != ModelKind::Llm {
+            Some("http://127.0.0.1:18488".to_string())
+        } else {
+            None
+        };
+    }
+    state.emit_telemetry(&app).await;
+    let _ = sync_single_account(&state, &account_id, Some(access_token.clone())).await;
+    state.emit_config(&app).await;
+
+    // Continuous 3-second telemetry & keep-alive loop
+    let started = Instant::now();
+    let mut tick = 0_u64;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tick += 1;
+
+        let probe_res = {
+            let guard = ssh_arc.lock().await;
+            guard.exec_command(TELEMETRY_PROBE_CMD).await
+        };
+
+        if let Ok((raw, _)) = probe_res {
+            let parsed = parse_telemetry_output(&raw);
+            let elapsed = started.elapsed().as_secs();
+            let cost = ((elapsed as f64 / 3600.0) * burn_rate * 10.0).round() / 10.0;
+            let metrics = state.gateway.get_metrics();
+
+            let mut tel = state.telemetry.write().await;
+            tel.gpu_name = parsed.gpu_name;
+            tel.gpu_util_pct = parsed.gpu_util_pct;
+            tel.temp_c = parsed.temp_c;
+            tel.power_w = parsed.power_w;
+            tel.vram_used_gb = ((parsed.vram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+            tel.vram_total_gb = ((parsed.vram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+            tel.ram_used_gb = ((parsed.ram_used_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+            tel.ram_total_gb = ((parsed.ram_total_mib as f64 / 1024.0) * 10.0).round() / 10.0;
+            tel.disk_used_gb = parsed.disk_used_gb;
+            tel.disk_total_gb = parsed.disk_total_gb;
+            tel.gcs_upload = parsed.gcs_upload;
+            tel.session_elapsed_secs = elapsed;
+            tel.session_cost_ccu = cost;
+            tel.latency_ms = metrics.last_latency_ms;
+            tel.tokens_per_sec = metrics.last_tokens_per_sec;
+            tel.last_prompt_tokens = metrics.last_prompt_tokens;
+            if burn_rate > 0.01 && tel.account_balance_ccu > 0.0 {
+                tel.remaining_hours = (tel.account_balance_ccu / burn_rate).floor();
+            }
+            drop(tel);
+            state.emit_telemetry(&app).await;
+        }
+
+        // Send Colab keep-alive every 60 seconds (20 ticks)
+        if tick % 20 == 0 {
+            let _ = colab_api::send_keep_alive(&client, &access_token, &runtime.endpoint).await;
+        }
+    }
+}
+
+#[tauri::command]
+async fn hot_restart_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let ssh_arc = {
+        let sess = state.session.lock().await;
+        sess.as_ref()
+            .and_then(|s| s.ssh.clone())
+            .ok_or_else(|| "当前没有在线的原生 SSH 会话，无法热重启".to_string())?
+    };
+
+    let cfg = state.config.read().await.clone();
+    let model = cfg
+        .models
+        .iter()
+        .find(|m| m.id == cfg.selected_model_id)
+        .cloned()
+        .ok_or_else(|| "未找到当前选中模型".to_string())?;
+    let hf_token = state.vault.get_hf_token().ok().flatten();
+    let gcs_hmac = state.vault.get_gcs_hmac().ok().flatten();
+
+    let script = {
+        let params = RemoteBootstrapParams {
+            model: &model,
+            llm_params: &cfg.llm_params,
+            gcs: &cfg.gcs,
+            hf_token: hf_token.as_deref(),
+            gcs_hmac: gcs_hmac
+                .as_ref()
+                .map(|(a, s)| (a.as_str(), s.as_str())),
+        };
+        match model.kind {
+            ModelKind::Llm => build_llm_bootstrap_script(&params),
+            ModelKind::Image | ModelKind::Video => build_comfy_bootstrap_script(&params),
+        }
+    };
+
+    state
+        .logger
+        .info("远端部署", format!("保留当前 GPU 显卡，正在热重启并加载 [{}]...", model.name));
+    let guard = ssh_arc.lock().await;
+    guard
+        .exec_command(&script)
+        .await
+        .map_err(|e| format!("热重启失败: {e}"))?;
+    state.gateway.set_model_id(model.id.clone());
+    state.logger.info("远端部署", "热重启完成，永久固定连接继续可用");
+    state.emit_telemetry(&app).await;
+    Ok("热重启完成".to_string())
+}
+
+async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
+    let taken = {
+        let mut sess = state.session.lock().await;
+        sess.take()
+    };
+    state.gateway.set_upstream(None, None);
+
+    if let Some(handle) = taken {
+        if let Some(worker) = handle.worker_task {
+            worker.abort();
+        }
+        if let Some(rt) = handle.runtime {
+            let proxy = state.config.read().await.proxy.clone();
+            if let Ok(client) = build_http_client(&proxy) {
+                let _ = colab_api::unassign_runtime(&client, &handle.access_token, &rt.endpoint)
+                    .await;
+                state.logger.info(
+                    "抢卡",
+                    format!("已发送关机释放指令：{}（停止扣点）", rt.endpoint),
+                );
+            }
+        }
+        if let Some(ssh_arc) = handle.ssh {
+            if let Ok(ssh_mutex) = Arc::try_unwrap(ssh_arc) {
+                ssh_mutex.into_inner().shutdown();
+            }
+        }
+        let _ = sync_single_account(state, &handle.account_id, Some(handle.access_token)).await;
+    }
+
+    {
+        let mut tel = state.telemetry.write().await;
+        let balance = tel.account_balance_ccu;
+        *tel = RuntimeTelemetry {
+            account_balance_ccu: balance,
+            ..RuntimeTelemetry::default()
+        };
+    }
+    state.emit_telemetry(app).await;
+    state.emit_config(app).await;
+}
+
+#[tauri::command]
+async fn stop_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    teardown_local_session(&app, &state).await;
+    Ok("已关机并停止扣点".to_string())
+}
+
+#[tauri::command]
+async fn run_speed_test(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<SpeedTestResult, String> {
+    let port = state.config.read().await.local_gateway_port;
+    let res = proxy_gateway::run_speed_test(&state.gateway, port).await;
+    if res.ok {
+        let mut tel = state.telemetry.write().await;
+        tel.latency_ms = Some(res.latency_ms);
+        tel.tokens_per_sec = res.tokens_per_sec;
+        if let Some(pt) = res.prompt_tokens {
+            tel.last_prompt_tokens = Some(pt);
+        }
+        drop(tel);
+        state.emit_telemetry(&app).await;
+    }
+    state.logger.info("网关", &res.message);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn launch_codex(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let cfg = state.config.read().await.clone();
+    let conn = state.connection_info(&cfg);
+    let msg = integrations::launch_codex_terminal(&conn.base_url, &conn.api_key, &conn.model_id)
+        .map_err(|e| e.to_string())?;
+    state.logger.info("联动", &msg);
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn sync_workbuddy(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let cfg = state.config.read().await.clone();
+    let conn = state.connection_info(&cfg);
+    let custom = if cfg.workbuddy_config_path.trim().is_empty() {
+        None
+    } else {
+        Some(cfg.workbuddy_config_path.as_str())
+    };
+    let path = integrations::sync_workbuddy_config(custom, &conn.base_url, &conn.api_key, &conn.model_id)
+        .map_err(|e| e.to_string())?;
+    let msg = format!("已同步 WorkBuddy 配置：{}", path.display());
+    state.logger.info("联动", &msg);
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| format!("无法打开链接: {e}"))
+}
+
+#[tauri::command]
+async fn get_logs(state: State<'_, Arc<AppState>>) -> Result<Vec<LogEntry>, String> {
+    Ok(state.logger.snapshot())
+}
+
+#[tauri::command]
+async fn clear_logs(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.logger.clear();
+    Ok(())
+}
+
+#[tauri::command]
+async fn request_quit(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    stop_machines: bool,
+) -> Result<(), String> {
+    if stop_machines {
+        teardown_local_session(&app, &state).await;
+    }
+    app.exit(0);
+    Ok(())
+}
+
+pub fn run() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let vault = Arc::new(Vault::new().expect("initialize local vault"));
+    let initial_cfg = vault.load_config().unwrap_or_default();
+    let local_api_key = vault.get_or_create_local_api_key();
+    let logger = Arc::new(AppLogger::new());
+    let gateway = Arc::new(GatewayState::new(
+        local_api_key.clone(),
+        initial_cfg.selected_model_id.clone(),
+        Arc::clone(&logger),
+    ));
+
+    let gateway_port = initial_cfg.local_gateway_port;
+    let initial_balance = initial_cfg
+        .accounts
+        .iter()
+        .find(|a| a.is_active)
+        .map(|a| a.balance_ccu)
+        .unwrap_or(0.0);
+
+    let initial_telemetry = RuntimeTelemetry {
+        account_balance_ccu: initial_balance,
+        ctx_active_label: format_ctx_label(initial_cfg.llm_params.context_size),
+        supports_vision: initial_cfg.llm_params.enable_vision,
+        ..RuntimeTelemetry::default()
+    };
+
+    let app_state = Arc::new(AppState {
+        vault,
+        config: Arc::new(RwLock::new(initial_cfg)),
+        telemetry: Arc::new(RwLock::new(initial_telemetry)),
+        logger: Arc::clone(&logger),
+        gateway: Arc::clone(&gateway),
+        local_api_key,
+        session: Arc::new(Mutex::new(None)),
+    });
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .manage(Arc::clone(&app_state))
+        .setup(move |app| {
+            // Start fixed local OpenAI/Codex proxy gateway on 127.0.0.1:18400
+            let gw_state = Arc::clone(&gateway);
+            let gw_logger = Arc::clone(&logger);
+            tauri::async_runtime::spawn(async move {
+                match proxy_gateway::start_gateway_server(gateway_port, gw_state).await {
+                    Ok(bound) => {
+                        gw_logger.info(
+                            "网关",
+                            format!("永久固定代理已就绪：http://127.0.0.1:{bound}/v1"),
+                        );
+                    }
+                    Err(e) => {
+                        gw_logger.error(
+                            "网关",
+                            format!("本地固定端口 {gateway_port} 监听失败: {e}"),
+                        );
+                    }
+                }
+            });
+
+            // Forward Rust logs to WebView frontend events in real time
+            let handle_for_logs = app.handle().clone();
+            let mut log_rx = logger.subscribe();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(entry) = log_rx.recv().await {
+                    let _ = handle_for_logs.emit("log-line", entry);
+                }
+            });
+
+            // Build Windows system tray
+            let show_item = MenuItemBuilder::with_id("show", "显示主面板").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "退出程序").build(app)?;
+            let menu = MenuBuilder::new(app)
+                .items(&[&show_item, &quit_item])
+                .build()?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip("Colab GPU Deck")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder.build(app)?;
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap_state,
+            get_telemetry,
+            set_mode_and_model,
+            save_settings,
+            save_gcs_warehouse,
+            refresh_gcs_stats,
+            save_hf_token,
+            search_hf_models,
+            inspect_hf_repo,
+            add_custom_model,
+            delete_custom_model,
+            add_google_account_oauth,
+            import_account_refresh_token,
+            refresh_all_accounts,
+            switch_active_account,
+            stop_account_machines,
+            delete_account,
+            start_session,
+            hot_restart_session,
+            stop_session,
+            run_speed_test,
+            launch_codex,
+            sync_workbuddy,
+            open_external_url,
+            get_logs,
+            clear_logs,
+            request_quit,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Colab GPU Deck");
+}

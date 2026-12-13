@@ -1,0 +1,61 @@
+[package]
+name = "colab-gpu-deck"
+version = "0.1.0"
+description = "Lightweight Windows GUI Deck for Google Colab GPU (Native SSH + GCS HMAC + Fixed OpenAI/Codex Gateway)"
+authors = ["Colab GPU Deck Contributors"]
+edition = "2021"
+
+[lib]
+name = "colab_gpu_deck_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+bytes = "1"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "socks"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+russh = "=0.51.1"
+base64ct = "1.6"
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+directories = "5"
+quick-xml = "0.37"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service"] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

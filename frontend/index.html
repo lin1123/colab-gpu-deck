@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Colab GPU Deck</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-nav">
+      <nav class="nav-pills" role="tablist">
+        <button class="nav-pill active" data-tab="console">控制台</button>
+        <button class="nav-pill" data-tab="models">模型库</button>
+        <button class="nav-pill" data-tab="settings">配置</button>
+        <button class="nav-pill" data-tab="accounts">账号</button>
+        <button class="nav-pill" data-tab="logs">日志</button>
+      </nav>
+      <button id="btn-quit" class="power-btn" title="退出程序">⏻</button>
+    </header>
+
+    <main id="view-root" class="view-root"></main>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-card" class="modal-card"></div>
+  </div>
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

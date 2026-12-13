@@ -1,0 +1,56 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  release-windows:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri"
+
+      - name: Run Tests Before Release
+        working-directory: src-tauri
+        run: cargo test --all-targets
+
+      - name: Build & Publish Tauri Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "Colab GPU Deck v__VERSION__"
+          releaseBody: |
+            ## Colab GPU Deck (Windows x64)
+
+            - **NSIS 安装包**（`.exe`）：推荐日常安装使用
+            - **MSI 安装包**（`.msi`）：适合企业/静默部署
+            - **绿色便携版**（`ColabGPUDeck-portable-win64.zip`）：解压即用，内置 Edge WebView2 适配
+
+            内置纯 Rust 原生 SSH 隧道、Google 多账号保险箱、GCS HMAC 内网秒装缓存与 `127.0.0.1:18400/v1` 永久固定网关。
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis,msi
+
+      - name: Attach Portable ZIP to Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-portable | Out-Null
+          Copy-Item "src-tauri/target/release/colab-gpu-deck.exe" "dist-portable/ColabGPUDeck.exe"
+          Compress-Archive -Path "dist-portable/*" -DestinationPath "ColabGPUDeck-portable-win64.zip" -Force
+          gh release upload "${{ github.ref_name }}" "ColabGPUDeck-portable-win64.zip" --clobber

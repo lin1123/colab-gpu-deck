@@ -1,0 +1,21 @@
+# Rust / Tauri build artifacts
+/src-tauri/target/
+/dist-portable/
+*.zip
+*.exe
+*.msi
+
+# Local secrets & runtime state
+.env
+.env.*
+config.local.json
+*.pem
+*.key
+id_ed25519*
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
