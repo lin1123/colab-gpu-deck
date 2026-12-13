@@ -1168,7 +1168,7 @@ async fn run_provision_and_monitor_loop(
         }
 
         // Send Colab keep-alive every 60 seconds (20 ticks)
-        if tick % 20 == 0 {
+        if tick.is_multiple_of(20) {
             let _ = colab_api::send_keep_alive(&client, &access_token, &runtime.endpoint).await;
         }
     }
