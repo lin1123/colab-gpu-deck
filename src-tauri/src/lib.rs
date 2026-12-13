@@ -5,6 +5,7 @@ use crate::core::colab_api::{
     next_poll_delay_secs, AssignedRuntime, ColabError,
 };
 use crate::core::gcs_store::{self, GcsBucketStats};
+use crate::core::gdrive_store::{self, GdriveStats};
 use crate::core::hf_hub::{self, HfInspectReport, HfSearchResult};
 use crate::core::integrations;
 use crate::core::logger::AppLogger;
@@ -15,8 +16,8 @@ use crate::core::models::{
 };
 use crate::core::proxy_gateway::{self, GatewayState};
 use crate::core::remote_scripts::{
-    build_comfy_bootstrap_script, build_llm_bootstrap_script, RemoteBootstrapParams,
-    TELEMETRY_PROBE_CMD,
+    build_comfy_bootstrap_script, build_llm_bootstrap_script, GdriveRuntimeAuth,
+    RemoteBootstrapParams, FLUSH_SYNC_CMD, TELEMETRY_PROBE_CMD,
 };
 use crate::core::ssh_tunnel::{
     load_or_generate_ed25519, parse_telemetry_output, ActiveSshSession,
@@ -157,7 +158,15 @@ async fn set_mode_and_model(
 pub struct SaveSettingsPayload {
     pub gpu_policy: GpuPolicyConfig,
     pub llm_params: LlmParamsConfig,
+    #[serde(default)]
+    pub storage_backend: String,
     pub gcs_enable_cache: bool,
+    #[serde(default)]
+    pub gdrive_root_folder: String,
+    #[serde(default)]
+    pub gdrive_enable_cache: bool,
+    #[serde(default)]
+    pub gdrive_sync_comfy_outputs: bool,
     pub proxy: ProxyConfig,
     pub oauth: OAuthClientConfig,
     pub workbuddy_config_path: String,
@@ -184,7 +193,16 @@ async fn save_settings(
         let mut cfg = state.config.write().await;
         cfg.gpu_policy = payload.gpu_policy;
         cfg.llm_params = payload.llm_params;
+        if payload.storage_backend == "gcs" || payload.storage_backend == "gdrive" {
+            cfg.storage_backend = payload.storage_backend;
+        }
         cfg.gcs.enable_cache = payload.gcs_enable_cache;
+        if !payload.gdrive_root_folder.trim().is_empty() {
+            cfg.gdrive.root_folder =
+                gdrive_store::normalize_root_folder(&payload.gdrive_root_folder);
+        }
+        cfg.gdrive.enable_cache = payload.gdrive_enable_cache;
+        cfg.gdrive.sync_comfy_outputs = payload.gdrive_sync_comfy_outputs;
         cfg.proxy = payload.proxy;
         cfg.oauth = payload.oauth;
         cfg.workbuddy_config_path = payload.workbuddy_config_path;
@@ -244,6 +262,7 @@ async fn save_gcs_warehouse(
 
     {
         let mut cfg = state.config.write().await;
+        cfg.storage_backend = "gcs".to_string();
         cfg.gcs.bucket = stats.bucket.clone();
         cfg.gcs.endpoint = ep;
         cfg.gcs.region = reg;
@@ -312,6 +331,263 @@ async fn refresh_gcs_stats(
     );
     state.emit_config(&app).await;
     Ok(stats)
+}
+
+async fn apply_gdrive_stats_to_config(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    stats: GdriveStats,
+) -> Result<GdriveStats, String> {
+    {
+        let mut cfg = state.config.write().await;
+        cfg.storage_backend = "gdrive".to_string();
+        if !stats.account_email.is_empty() {
+            cfg.gdrive.account_email = stats.account_email.clone();
+        }
+        cfg.gdrive.root_folder = stats.root_folder.clone();
+        cfg.gdrive.cached_count = stats.cached_count;
+        cfg.gdrive.cached_size_gb = stats.cached_size_gb;
+        cfg.gdrive.drive_total_gb = stats.drive_total_gb;
+        cfg.gdrive.drive_used_gb = stats.drive_used_gb;
+        cfg.gdrive.token_configured = true;
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存 Google Drive 配置失败: {e}"))?;
+    }
+    state.logger.info(
+        "云盘",
+        format!(
+            "Google Drive 已同步：{} / {}（已缓存 {} 个模型，约 {:.1}GB；网盘已用 {:.1}/{:.1}GB）",
+            stats.account_email,
+            stats.root_folder,
+            stats.cached_count,
+            stats.cached_size_gb,
+            stats.drive_used_gb,
+            stats.drive_total_gb
+        ),
+    );
+    state.emit_config(app).await;
+    Ok(stats)
+}
+
+#[tauri::command]
+async fn connect_google_drive_oauth(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    root_folder: Option<String>,
+) -> Result<GdriveStats, String> {
+    let (cid, csec, proxy, folder) = {
+        let mut cfg = state.config.write().await;
+        if let Some(id) = client_id.filter(|s| !s.trim().is_empty()) {
+            cfg.oauth.client_id = id.trim().to_string();
+        }
+        if let Some(sec) = client_secret.filter(|s| !s.trim().is_empty()) {
+            cfg.oauth.client_secret = sec.trim().to_string();
+        }
+        if let Some(rf) = root_folder.filter(|s| !s.trim().is_empty()) {
+            cfg.gdrive.root_folder = gdrive_store::normalize_root_folder(&rf);
+        }
+        let _ = state.vault.save_config(&cfg);
+        (
+            cfg.oauth.client_id.clone(),
+            cfg.oauth.client_secret.clone(),
+            cfg.proxy.clone(),
+            cfg.gdrive.root_folder.clone(),
+        )
+    };
+
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let app_clone = app.clone();
+    state
+        .logger
+        .info("云盘", "正在拉起浏览器授权大容量 Google Drive 仓库...");
+
+    let bundle = colab_api::run_oauth_pkce_flow_with_scopes(
+        &client,
+        &cid,
+        &csec,
+        gdrive_store::GDRIVE_OAUTH_SCOPES,
+        |url| {
+            app_clone
+                .opener()
+                .open_url(url, None::<&str>)
+                .map_err(|e| format!("无法打开浏览器: {e}"))
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let refresh_token = bundle.refresh_token.ok_or_else(|| {
+        "Google 未返回 refresh_token，请先在 Google 账号安全页移除旧授权后重新绑定".to_string()
+    })?;
+
+    state
+        .vault
+        .set_gdrive_refresh_token(&refresh_token)
+        .map_err(|e| format!("保存 Google Drive 凭据失败: {e}"))?;
+
+    let mut stats = gdrive_store::fetch_drive_stats(&client, &bundle.access_token, &folder)
+        .await
+        .map_err(|e| format!("读取 Google Drive 容量失败: {e}"))?;
+    if stats.account_email.is_empty() {
+        stats.account_email = bundle.email;
+    }
+
+    apply_gdrive_stats_to_config(&app, &state, stats).await
+}
+
+#[tauri::command]
+async fn import_google_drive_refresh_token(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    refresh_token: String,
+    root_folder: Option<String>,
+) -> Result<GdriveStats, String> {
+    let rt = refresh_token.trim().to_string();
+    if rt.is_empty() {
+        return Err("Google Drive Refresh Token 不能为空".to_string());
+    }
+    let (oauth, proxy, folder) = {
+        let mut cfg = state.config.write().await;
+        if let Some(rf) = root_folder.filter(|s| !s.trim().is_empty()) {
+            cfg.gdrive.root_folder = gdrive_store::normalize_root_folder(&rf);
+        }
+        (
+            cfg.oauth.clone(),
+            cfg.proxy.clone(),
+            cfg.gdrive.root_folder.clone(),
+        )
+    };
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let access_token =
+        colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
+            .await
+            .map_err(|e| e.to_string())?;
+    let stats = gdrive_store::fetch_drive_stats(&client, &access_token, &folder)
+        .await
+        .map_err(|e| format!("验证 Google Drive Token 失败: {e}"))?;
+
+    state
+        .vault
+        .set_gdrive_refresh_token(&rt)
+        .map_err(|e| format!("保存 Google Drive 凭据失败: {e}"))?;
+
+    apply_gdrive_stats_to_config(&app, &state, stats).await
+}
+
+#[tauri::command]
+async fn refresh_gdrive_stats(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<GdriveStats, String> {
+    let (oauth, proxy, folder) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.oauth.clone(),
+            cfg.proxy.clone(),
+            cfg.gdrive.root_folder.clone(),
+        )
+    };
+    let rt = state
+        .vault
+        .get_gdrive_refresh_token()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "尚未绑定 Google Drive 账号，请点击「绑定网盘」完成授权".to_string())?;
+
+    let client = build_http_client(&proxy).map_err(|e| e.to_string())?;
+    let access_token =
+        colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
+            .await
+            .map_err(|e| e.to_string())?;
+    let stats = gdrive_store::fetch_drive_stats(&client, &access_token, &folder)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    apply_gdrive_stats_to_config(&app, &state, stats).await
+}
+
+#[tauri::command]
+async fn disconnect_google_drive(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppConfig, String> {
+    let _ = state.vault.delete_gdrive_refresh_token();
+    let updated = {
+        let mut cfg = state.config.write().await;
+        cfg.gdrive.account_email.clear();
+        cfg.gdrive.cached_count = 0;
+        cfg.gdrive.cached_size_gb = 0.0;
+        cfg.gdrive.drive_total_gb = 0.0;
+        cfg.gdrive.drive_used_gb = 0.0;
+        cfg.gdrive.token_configured = false;
+        state
+            .vault
+            .save_config(&cfg)
+            .map_err(|e| format!("保存配置失败: {e}"))?;
+        cfg.clone()
+    };
+    state
+        .logger
+        .info("云盘", "已解绑 Google Drive 仓库并清除本地凭据");
+    state.emit_config(&app).await;
+    Ok(updated)
+}
+
+struct OwnedGdriveAuth {
+    client_id: String,
+    client_secret: String,
+    access_token: String,
+    refresh_token: String,
+}
+
+impl OwnedGdriveAuth {
+    fn as_borrowed(&self) -> GdriveRuntimeAuth<'_> {
+        GdriveRuntimeAuth {
+            client_id: &self.client_id,
+            client_secret: &self.client_secret,
+            access_token: &self.access_token,
+            refresh_token: &self.refresh_token,
+        }
+    }
+}
+
+async fn resolve_gdrive_auth(
+    state: &Arc<AppState>,
+    client: &reqwest::Client,
+    cfg: &AppConfig,
+) -> Option<OwnedGdriveAuth> {
+    if cfg.storage_backend != "gdrive" || !cfg.gdrive.token_configured {
+        return None;
+    }
+    let refresh_token = match state.vault.get_gdrive_refresh_token() {
+        Ok(Some(rt)) if !rt.trim().is_empty() => rt,
+        _ => return None,
+    };
+    match colab_api::refresh_access_token(
+        client,
+        &cfg.oauth.client_id,
+        &cfg.oauth.client_secret,
+        &refresh_token,
+    )
+    .await
+    {
+        Ok(access_token) => Some(OwnedGdriveAuth {
+            client_id: cfg.oauth.client_id.clone(),
+            client_secret: cfg.oauth.client_secret.clone(),
+            access_token,
+            refresh_token,
+        }),
+        Err(e) => {
+            state.logger.warn(
+                "云盘",
+                format!("刷新 Google Drive Token 失败，本次降级直连 HF 下载: {e}"),
+            );
+            None
+        }
+    }
 }
 
 #[tauri::command]
@@ -1005,22 +1281,30 @@ async fn run_provision_and_monitor_loop(
         tel.phase = SessionPhase::DeployingModel;
         tel.gpu_name = gpu_name.clone();
         tel.vram_total_gb = ((vram_mib as f64 / 1024.0) * 10.0).round() / 10.0;
-        tel.status_title = "模型部署中（GCS 秒装 / HF 拉取）...".to_string();
+        tel.status_title = if cfg.storage_backend == "gdrive" && cfg.gdrive.token_configured {
+            "模型部署中（Google Drive 缓存 / HF 拉取）...".to_string()
+        } else {
+            "模型部署中（GCS 秒装 / HF 拉取）...".to_string()
+        };
         tel.status_subtitle = format!("正在远端启动 {}", model.name);
     }
     state.emit_telemetry(&app).await;
 
     let hf_token = state.vault.get_hf_token().ok().flatten();
     let gcs_hmac = state.vault.get_gcs_hmac().ok().flatten();
+    let gdrive_auth = resolve_gdrive_auth(&state, &client, &cfg).await;
     let script = {
         let params = RemoteBootstrapParams {
             model: &model,
             llm_params: &cfg.llm_params,
+            storage_backend: &cfg.storage_backend,
             gcs: &cfg.gcs,
+            gdrive: &cfg.gdrive,
             hf_token: hf_token.as_deref(),
             gcs_hmac: gcs_hmac
                 .as_ref()
                 .map(|(a, s)| (a.as_str(), s.as_str())),
+            gdrive_auth: gdrive_auth.as_ref().map(OwnedGdriveAuth::as_borrowed),
         };
         match model.kind {
             ModelKind::Llm => build_llm_bootstrap_script(&params),
@@ -1195,16 +1479,23 @@ async fn hot_restart_session(
         .ok_or_else(|| "未找到当前选中模型".to_string())?;
     let hf_token = state.vault.get_hf_token().ok().flatten();
     let gcs_hmac = state.vault.get_gcs_hmac().ok().flatten();
+    let gdrive_auth = match build_http_client(&cfg.proxy) {
+        Ok(client) => resolve_gdrive_auth(&state, &client, &cfg).await,
+        Err(_) => None,
+    };
 
     let script = {
         let params = RemoteBootstrapParams {
             model: &model,
             llm_params: &cfg.llm_params,
+            storage_backend: &cfg.storage_backend,
             gcs: &cfg.gcs,
+            gdrive: &cfg.gdrive,
             hf_token: hf_token.as_deref(),
             gcs_hmac: gcs_hmac
                 .as_ref()
                 .map(|(a, s)| (a.as_str(), s.as_str())),
+            gdrive_auth: gdrive_auth.as_ref().map(OwnedGdriveAuth::as_borrowed),
         };
         match model.kind {
             ModelKind::Llm => build_llm_bootstrap_script(&params),
@@ -1236,6 +1527,20 @@ async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
     if let Some(handle) = taken {
         if let Some(worker) = handle.worker_task {
             worker.abort();
+        }
+        // Flush pending ComfyUI outputs & workflows to Google Drive before destroying the VM
+        if let Some(ssh_arc) = handle.ssh.as_ref() {
+            let flush = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+                let guard = ssh_arc.lock().await;
+                guard.exec_command(FLUSH_SYNC_CMD).await
+            })
+            .await;
+            if matches!(flush, Ok(Ok((ref out, _))) if out.contains("SYNC_FLUSH_OK")) {
+                state.logger.info(
+                    "云盘",
+                    "关机前已将 ComfyUI 作品与工作流同步至 Google Drive",
+                );
+            }
         }
         if let Some(rt) = handle.runtime {
             let proxy = state.config.read().await.proxy.clone();
@@ -1489,6 +1794,10 @@ pub fn run() {
             save_settings,
             save_gcs_warehouse,
             refresh_gcs_stats,
+            connect_google_drive_oauth,
+            import_google_drive_refresh_token,
+            refresh_gdrive_stats,
+            disconnect_google_drive,
             save_hf_token,
             search_hf_models,
             inspect_hf_repo,

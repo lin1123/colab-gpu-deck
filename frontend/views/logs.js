@@ -1,6 +1,6 @@
 import { esc } from "../app.js";
 
-const MODULES = ["ALL", "抢卡", "SSH", "远端部署", "GCS", "网关", "账号", "联动", "系统"];
+const MODULES = ["ALL", "抢卡", "SSH", "远端部署", "云盘", "GCS", "网关", "账号", "联动", "系统"];
 
 export function renderLogsView(root, ctx) {
   const { store, invoke, copyText, showToast } = ctx;

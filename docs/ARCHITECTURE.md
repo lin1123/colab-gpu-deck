@@ -29,6 +29,7 @@
 | `core/remote_scripts.rs` | 生成远端 Bash 引导脚本：LLM 模式自动部署 `s5cmd` 与 `llama-server`（支持 GCS 优先拉取、HF `hf_transfer` 回退、`-fa on -ctk q8_0 -ctv q8_0 --jinja` 与后台异步 GCS 回传）；图像/视频模式拉起 ComfyUI；定义 3 秒硬件遥测探针 `TELEMETRY_PROBE_CMD` |
 | `core/proxy_gateway.rs` | 基于 Axum 0.8 监听 `127.0.0.1:18400`，实现 Bearer API Key 鉴权、`/health`、`/v1/models`、`/v1/chat/completions`（含 SSE 透传）、`/v1/responses` 转译、`reasoning_effort` 预算映射与一键测速 |
 | `core/gcs_store.rs` | 纯 Rust 实现 AWS S3 Signature Version 4（HMAC-SHA256）签名，调用 GCS XML API `list-type=2` 并使用 `quick-xml` 统计缓存模型数量与总容量 |
+| `core/gdrive_store.rs` | 接入 Google Drive v3 API 获取网盘配额与缓存统计，生成 Base64 编码的 `rclone.conf`（由远端 `chmod 600` 解码落盘，避免命令行参数泄露） |
 | `core/hf_hub.rs` | 直连 Hugging Face Hub REST API 检索仓库、识别无审查标签、递归解析仓库文件树并计算 GGUF/视觉/KV Cache 综合显存体检报告 |
 | `core/integrations.rs` | 启动 Windows Terminal / PowerShell 并注入 OpenAI 环境变量供 Codex 使用；以无损合并方式将端点写入 WorkBuddy `providers.json` |
 | `core/logger.rs` | 线程安全 500 条环形日志缓冲区 + `tokio::sync::broadcast` 实时推送通道 |
@@ -83,6 +84,7 @@ stateDiagram-v2
   - `oauth_refresh_token:<account_id>`
   - `hf_token`
   - `gcs_hmac_access_key` / `gcs_hmac_secret_key`
+  - `gdrive_oauth_refresh_token`
   - `ssh_ed25519_private_key`
   - `local_api_key`
 - **网络暴露面**：本地网关、OAuth2 回调服务器及 SSH 转发端口全部严格绑定于 `127.0.0.1`，不向局域网暴露。
@@ -94,7 +96,7 @@ stateDiagram-v2
 
 ### Commands（前端 → 后端）
 - **状态与配置**：`get_bootstrap_state`、`get_telemetry`、`set_mode_and_model`、`save_settings`
-- **GCS 仓库**：`save_gcs_warehouse`、`refresh_gcs_stats`
+- **持久化仓库**：`save_gcs_warehouse`、`refresh_gcs_stats`、`connect_google_drive_oauth`、`import_google_drive_refresh_token`、`refresh_gdrive_stats`、`disconnect_google_drive`
 - **模型与 HF**：`save_hf_token`、`search_hf_models`、`inspect_hf_repo`、`add_custom_model`、`delete_custom_model`
 - **账号管理**：`add_google_account_oauth`、`import_account_refresh_token`、`refresh_all_accounts`、`switch_active_account`、`stop_account_machines`、`delete_account`
 - **算力控制与联动**：`start_session`、`hot_restart_session`、`stop_session`、`run_speed_test`、`launch_codex`、`sync_workbuddy`、`open_external_url`

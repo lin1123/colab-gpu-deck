@@ -27,7 +27,9 @@
 ### 3. 策略与缓存配置（Settings）
 - **严格分卡与反盲盒机制**：写代码 / 视频任务默认只保留 80GB/96GB 旗舰大卡（`G4 → A100 → H100`），通过 `nvidia-smi` 实测显存自动拒收 24GB L4 与 40GB A100 盲盒；画图任务默认锁定高性价比 24GB L4。
 - **温和巡逻防风控**：支持自定义巡逻间隔（默认 90 秒带随机抖动），遇到 HTTP `429` / `503` 自动执行指数退避。
-- **GCS HMAC 内网秒装仓库**：原生实现 AWS S3 SigV4 签名直连 Google Cloud Storage XML API，远端通过 `s5cmd` 优先从同云内网拉取缓存权重（约 30 秒就绪），首次从 HF 下载后后台异步回传至 GCS 仓库，多账号可共享同一私有桶。
+- **双云端持久化仓库（免费 Google Drive 优先 / GCS 可选）**：
+  - **Google Drive 大网盘模式（推荐 · \$0 额外费用）**：通过 `rclone` 绑定 1 个大容量 Google Drive 账号，多 Colab 算力账号共享模型缓存（支持 **LLM + ComfyUI 图片/视频权重**）；ComfyUI 生成作品（`output/`）与工作流（`user/`）支持**每 30 秒后台增量备份 + 关机前强制同步**，断连永不丢图。
+  - **GCS HMAC 内网秒装仓库（付费可选）**：原生实现 AWS S3 SigV4 签名直连 Google Cloud Storage XML API，远端通过 `s5cmd` 同区约 30 秒秒装缓存权重。
 - **网络代理与推理参数**：支持系统代理 / 手动 HTTP & SOCKS5 / 直连三种模式；支持最高 512K 独享上下文、`q8_0` KV Cache 量化、Flash Attention 及多模态看图开关。
 
 ### 4. 多账号保险箱（Accounts）
@@ -50,10 +52,10 @@ flowchart LR
     Core --> Vault["Windows 凭据管理器 & config.json"]
     Core --> ColabAPI["Google Colab API (抢卡 / 查余额 / 释放)"]
     Core --> HF["Hugging Face Hub API"]
-    Core --> GCS["GCS XML API (SigV4 HMAC)"]
+    Core --> Storage["Google Drive API / GCS XML API"]
     GW --> SSH
     SSH <-->|wss://.../colab/ssh| VM["Google Colab GPU VM (llama-server / ComfyUI)"]
-    VM <-->|s5cmd 内网秒装/回传| GCS
+    VM <-->|rclone 缓存 & 作品同步 / s5cmd| Storage
     VM <-->|hf_transfer| HF
 ```
 
@@ -85,7 +87,7 @@ flowchart LR
 1. **配置 Google 账号**：进入「账号」页点击 **添加账号**，填入 Google Cloud 桌面应用类型的 OAuth2 `Client ID` 拉起浏览器授权（或直接导入已有 `Refresh Token`）。
 2. **可选配置**：
    - 在「模型库」页点击 **Token** 填入 Hugging Face Read Token，解锁门控模型与高速下载。
-   - 在「配置」页点击 **换仓库** 绑定 GCS 存储桶及 HMAC 密钥，开启 30 秒内网秒装缓存。
+   - 在「配置」页的 **云端持久化仓库** 中优先选择 **Google Drive（免费大网盘）**，点击 **绑定网盘** 一键授权你的大容量谷歌网盘，即可自动缓存 LLM/ComfyUI 模型并每 30 秒 + 关机前自动备份 ComfyUI 作品与工作流（也支持切换为付费 **GCS 存储桶**）。
 3. **启动算力**：回到「控制台」选择模式与模型，点击 **一键抢卡启动**，等待验卡与部署完成。
 4. **接入客户端**：
    - 点击 **Codex 终端** 或 **同步 WorkBuddy** 一键接入；
@@ -181,6 +183,7 @@ colab-gpu-deck/
 │           ├── proxy_gateway.rs# 本地 Axum OpenAI / Codex 兼容代理网关
 │           ├── remote_scripts.rs# 远端 llama-server / ComfyUI 引导与探针脚本生成
 │           ├── gcs_store.rs    # GCS XML API SigV4 签名与仓库统计
+│           ├── gdrive_store.rs # Google Drive API 配额/缓存统计与 rclone 配置生成
 │           ├── hf_hub.rs       # Hugging Face 检索与 Colab 显存体检算法
 │           ├── integrations.rs # Windows Terminal Codex 联动与 WorkBuddy 配置同步
 │           ├── vault.rs        # 原子化 config.json 与 Windows 凭据管理器封装

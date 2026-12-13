@@ -218,11 +218,32 @@ pub async fn fetch_google_email(client: &Client, access_token: &str) -> Result<S
         .ok_or_else(|| ColabError::Parse("未能读取 Google 账号邮箱".to_string()))
 }
 
-/// Runs a local PKCE OAuth2 loopback flow in the user's browser and returns tokens + email.
+/// Runs a local PKCE OAuth2 loopback flow for Google Colab scopes.
 pub async fn run_oauth_pkce_flow<F>(
     client: &Client,
     client_id: &str,
     client_secret: &str,
+    open_browser: F,
+) -> Result<OAuthTokenBundle, ColabError>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    run_oauth_pkce_flow_with_scopes(
+        client,
+        client_id,
+        client_secret,
+        "openid email profile https://www.googleapis.com/auth/colaboratory",
+        open_browser,
+    )
+    .await
+}
+
+/// Runs a local PKCE OAuth2 loopback flow in the user's browser with custom scopes and returns tokens + email.
+pub async fn run_oauth_pkce_flow_with_scopes<F>(
+    client: &Client,
+    client_id: &str,
+    client_secret: &str,
+    scopes: &str,
     open_browser: F,
 ) -> Result<OAuthTokenBundle, ColabError>
 where
@@ -252,7 +273,6 @@ where
     let state_bytes: [u8; 16] = rand::thread_rng().gen();
     let state = URL_SAFE_NO_PAD.encode(state_bytes);
 
-    let scopes = "openid email profile https://www.googleapis.com/auth/colaboratory";
     let mut auth_url = url::Url::parse(GOOGLE_AUTH_ENDPOINT)
         .map_err(|e| ColabError::OAuth(e.to_string()))?;
     auth_url

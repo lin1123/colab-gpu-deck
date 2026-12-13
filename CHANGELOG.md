@@ -5,6 +5,15 @@ All notable changes to **Colab GPU Deck** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Google Drive 持久化仓库（`rclone` 零额外费用方案）**：
+  - 新增独立的大容量 Google Drive 账号 OAuth2 PKCE 授权与 Refresh Token 导入（令牌存入 Windows 凭据管理器，多 Colab 算力账号共享同一网盘）。
+  - 在「配置」页支持自由切换 `Google Drive（免费大网盘）` 与 `GCS 存储桶（GCP 付费）`，实时展示网盘容量与已缓存模型统计。
+  - LLM（GGUF + `mmproj`）与 ComfyUI（图片 / 视频模型）全面接入 Google Drive 缓存读写（先高速拉取到本地 NVMe SSD 再推理，避免 FUSE 挂载卡顿）。
+  - ComfyUI 新增历史工作流开机自动恢复、每 30 秒后台增量备份（`rclone copy`，绝不误删历史作品）以及关机释放实例前强制同步（`FLUSH_SYNC_CMD`）。
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

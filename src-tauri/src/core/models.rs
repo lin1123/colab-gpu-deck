@@ -119,6 +119,40 @@ impl Default for GcsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GoogleDriveConfig {
+    pub account_email: String,
+    pub root_folder: String,
+    pub enable_cache: bool,
+    pub sync_comfy_outputs: bool,
+    pub cached_count: u32,
+    pub cached_size_gb: f64,
+    pub drive_total_gb: f64,
+    pub drive_used_gb: f64,
+    pub token_configured: bool,
+}
+
+impl Default for GoogleDriveConfig {
+    fn default() -> Self {
+        Self {
+            account_email: String::new(),
+            root_folder: "ColabGPUDeck".to_string(),
+            enable_cache: true,
+            sync_comfy_outputs: true,
+            cached_count: 0,
+            cached_size_gb: 0.0,
+            drive_total_gb: 0.0,
+            drive_used_gb: 0.0,
+            token_configured: false,
+        }
+    }
+}
+
+fn default_storage_backend() -> String {
+    "gdrive".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProxyConfig {
     /// "system", "manual", or "direct"
     pub mode: String,
@@ -150,7 +184,12 @@ pub struct AppConfig {
     pub selected_model_id: String,
     pub gpu_policy: GpuPolicyConfig,
     pub llm_params: LlmParamsConfig,
+    /// "gdrive" (Google Drive via rclone) or "gcs" (GCS HMAC via s5cmd)
+    #[serde(default = "default_storage_backend")]
+    pub storage_backend: String,
     pub gcs: GcsConfig,
+    #[serde(default)]
+    pub gdrive: GoogleDriveConfig,
     pub proxy: ProxyConfig,
     pub oauth: OAuthClientConfig,
     pub hf_token_configured: bool,
@@ -171,7 +210,9 @@ impl Default for AppConfig {
             selected_model_id: default_selected,
             gpu_policy: GpuPolicyConfig::default(),
             llm_params: LlmParamsConfig::default(),
+            storage_backend: default_storage_backend(),
             gcs: GcsConfig::default(),
+            gdrive: GoogleDriveConfig::default(),
             proxy: ProxyConfig::default(),
             oauth: OAuthClientConfig::default(),
             hf_token_configured: false,

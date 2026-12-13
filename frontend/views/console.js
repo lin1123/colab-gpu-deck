@@ -40,9 +40,11 @@ export function renderConsoleView(root, ctx) {
         : `${tel.latencyMs}ms`
       : "--";
 
+  const storageTargetLabel =
+    (cfg.storageBackend || "gdrive") === "gdrive" ? "Google Drive" : "GCS 仓库";
   const gcsHtml = tel.gcsUpload?.active
     ? `<div class="gcs-banner mt-8">
-         <span>☁ 后台存 GCS 仓库 (${tel.gcsUpload.fileIndex}/${tel.gcsUpload.fileTotal}): ${esc(tel.gcsUpload.filename)}</span>
+         <span>☁ 后台存 ${storageTargetLabel} (${tel.gcsUpload.fileIndex}/${tel.gcsUpload.fileTotal}): ${esc(tel.gcsUpload.filename)}</span>
          <strong>${tel.gcsUpload.percent}%</strong>
        </div>`
     : "";

@@ -65,18 +65,34 @@ Colab GPU Deck 支持多 Google 账号管理，支持 **浏览器 OAuth2 PKCE �
 
 ---
 
-## 四、配置 GCS HMAC 模型秒装仓库（可选，强烈推荐）
+## 四、配置云端持久化仓库（Google Drive 免费大网盘 / GCS 私有桶）
 
-Colab 每次分配到的虚拟机磁盘均为临时环境。配置 Google Cloud Storage（GCS）私有存储桶后：
-- **首次启动某模型**：远端 VM 通过 `hf_transfer` 从 Hugging Face 满速拉取权重并立即启动推理服务，同时在后台异步使用 `s5cmd` 将权重回传到你的 GCS 桶（控制台顶部会实时展示上传百分比）。
-- **二次及后续启动**：直接从谷歌云内网（GCP → Colab）通过 `s5cmd` 拉取权重，通常约 30 秒即可完成装模上线，且**多个 Google 账号可共享同一个私有 GCS 桶**。
+Colab 每次分配到的虚拟机磁盘均为临时环境，关机或断连后临时文件会被销毁。本工具提供 **两种云端持久化方案**，在「配置 → 云端持久化仓库」中自由切换：
 
-### 配置步骤
+### 方案 A：Google Drive 大网盘模式（推荐 · \$0 额外费用）
+
+如果你已有较大容量的 Google Drive（如 Google One 2TB 套餐），**无需购买付费 GCS 存储桶**：
+
+1. **前置准备（Google Cloud Console）**：
+   - 在你创建 OAuth 桌面客户端的同一个 Google Cloud 项目中，进入 **API 和服务 → 已启用的 API 和服务 → 启用 API 和服务**，搜索并启用 **Google Drive API**。
+2. **绑定大容量网盘账号**：
+   - 在 Colab GPU Deck 切换到 **配置** 页 → **云端持久化仓库** 选择 **Google Drive（免费大网盘）** → 点击 **绑定网盘**。
+   - 填写网盘根目录名（默认 `ColabGPUDeck`），点击 **拉起浏览器授权 Google Drive**（选择你容量最大的那个 Google 账号，或导入已有 Drive Refresh Token）。
+   - 令牌将加密保存在 Windows 凭据管理器，**后续无论你在「账号」页切换哪个 Colab 算力账号，都会共用这同一个大网盘**。
+3. **网盘目录结构（自动创建）**：
+   - `ColabGPUDeck/models/<MODEL_ID>/`：大语言模型 GGUF 与 `mmproj` 权重缓存
+   - `ColabGPUDeck/comfy_models/<MODEL_ID>/`：ComfyUI 图片 / 视频模型权重缓存
+   - `ColabGPUDeck/comfy_outputs/`：ComfyUI 生成的图片/视频成品（每 30 秒增量 `rclone copy` 备份 + 关机前强制同步，**永不删除历史作品**）
+   - `ColabGPUDeck/comfy_user/`：ComfyUI 工作流与用户配置（开机自动恢复，运行时增量备份）
+
+### 方案 B：GCS HMAC 模型秒装仓库（可选 · GCP 按量付费）
+
+若追求同区域约 30 秒极速秒装，可切换至 **GCS 存储桶**：
 1. 在 Google Cloud Storage 中创建一个私有存储桶（建议区域选 `us-central1` 等与 Colab 机房就近的区域，记录桶名如 `gs://my-colab-models`）。
 2. 进入 **Cloud Storage → 设置 → 互操作性（Interoperability）**，为服务账号或用户创建一组 **HMAC 密钥**，获取：
    - **Access ID**（通常以 `GOOG1E...` 开头）
    - **Secret Key**
-3. 在 Colab GPU Deck 切换到 **配置** 页 → **GCS 模型秒装仓库** → 点击 **换仓库**：
+3. 在 Colab GPU Deck 切换到 **配置** 页 → **云端持久化仓库** 选择 **GCS 存储桶** → 点击 **换仓库**：
    - 桶名称：`gs://<你的桶名>`
    - Endpoint：`https://storage.googleapis.com`（默认）
    - 区域：`auto`（或你的存储桶区域）

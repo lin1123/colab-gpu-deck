@@ -11,6 +11,7 @@ const KEY_LOCAL_API: &str = "local_api_key";
 const KEY_HF_TOKEN: &str = "hf_token";
 const KEY_GCS_ACCESS: &str = "gcs_hmac_access_key";
 const KEY_GCS_SECRET: &str = "gcs_hmac_secret_key";
+const KEY_GDRIVE_REFRESH_TOKEN: &str = "gdrive_oauth_refresh_token";
 const KEY_SSH_PRIVATE: &str = "ssh_ed25519_private_key";
 
 #[derive(Debug, Error)]
@@ -172,6 +173,18 @@ impl Vault {
 
     pub fn set_ssh_private_key(&self, pem: &str) -> Result<(), VaultError> {
         self.set_secret(KEY_SSH_PRIVATE, pem)
+    }
+
+    pub fn set_gdrive_refresh_token(&self, refresh_token: &str) -> Result<(), VaultError> {
+        self.set_secret(KEY_GDRIVE_REFRESH_TOKEN, refresh_token)
+    }
+
+    pub fn get_gdrive_refresh_token(&self) -> Result<Option<String>, VaultError> {
+        self.get_secret(KEY_GDRIVE_REFRESH_TOKEN)
+    }
+
+    pub fn delete_gdrive_refresh_token(&self) -> Result<(), VaultError> {
+        self.delete_secret(KEY_GDRIVE_REFRESH_TOKEN)
     }
 }
 
