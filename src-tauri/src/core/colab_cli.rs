@@ -58,7 +58,7 @@ pub enum CliAuthStart {
     AlreadyAuthenticated(CliUsageInfo),
     NeedsCode {
         auth_url: String,
-        pending: PendingCliAuth,
+        pending: Box<PendingCliAuth>,
     },
 }
 
@@ -276,12 +276,12 @@ pub async fn start_interactive_auth(proxy: &ProxyConfig) -> Result<CliAuthStart,
             });
             Ok(CliAuthStart::NeedsCode {
                 auth_url,
-                pending: PendingCliAuth {
+                pending: Box::new(PendingCliAuth {
                     child,
                     stdin: Some(stdin),
                     stdout_rx: Some(stdout_rx),
                     stderr_rx: Some(stderr_rx),
-                },
+                }),
             })
         }
         Ok(None) => {
@@ -669,20 +669,17 @@ pub fn parse_usage_output(raw: &str) -> Result<CliUsageInfo, ColabCliError> {
 
     for line in raw.lines() {
         let lower = line.trim().to_lowercase();
-        if let Some(pos) = lower.find("current balance:") {
-            let rest = lower[pos + "current balance:".len()..].trim();
+        if let Some((_, rest)) = lower.split_once("current balance:") {
             if let Some(num_str) = rest.split_whitespace().next() {
                 balance = num_str.parse::<f64>().ok();
             }
-        } else if let Some(pos) = lower.find("usage rate:") {
-            let rest = lower[pos + "usage rate:".len()..].trim();
+        } else if let Some((_, rest)) = lower.split_once("usage rate:") {
             let num_str = rest.split('/').next().unwrap_or("").trim();
             if let Ok(v) = num_str.parse::<f64>() {
                 rate = v;
             }
-        } else if let Some(pos) = lower.find("active assignments:") {
-            let rest = lower[pos + "active assignments:".len()..].trim();
-            if let Ok(v) = rest.parse::<u32>() {
+        } else if let Some((_, rest)) = lower.split_once("active assignments:") {
+            if let Ok(v) = rest.trim().parse::<u32>() {
                 active = v;
             }
         }

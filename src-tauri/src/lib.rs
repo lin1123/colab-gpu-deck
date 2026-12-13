@@ -901,7 +901,7 @@ async fn start_colab_cli_auth(
         CliAuthStart::NeedsCode { auth_url, pending } => {
             {
                 let mut slot = state.pending_cli_auth.lock().await;
-                *slot = Some(pending);
+                *slot = Some(*pending);
             }
             if let Err(e) = app.opener().open_url(&auth_url, None::<&str>) {
                 state
