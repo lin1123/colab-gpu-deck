@@ -275,6 +275,33 @@ pub fn extract_quant_label(filename: &str) -> String {
     "GGUF".to_string()
 }
 
+pub fn detect_comfy_precision_tag(path: &str) -> Option<&'static str> {
+    let lower = path.to_lowercase();
+    let first_dir = lower.split('/').next().unwrap_or("");
+    if matches!(first_dir, "vae" | "loras" | "embeddings" | "upscale_models") {
+        return None;
+    }
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if name.contains("fp8") || name.contains("e4m3") || name.contains("e5m2") {
+        Some("fp8")
+    } else if name.contains("int8") || name.contains("q8_") || name.contains("_q8") {
+        Some("int8")
+    } else if name.contains("w4a8")
+        || name.contains("nvfp4")
+        || name.contains("fp4")
+        || name.contains("int4")
+        || name.contains("nf4")
+    {
+        Some("w4a8")
+    } else if name.contains("bf16") || name.contains("fp16") || name.contains("_f16") {
+        Some("bf16")
+    } else if name.contains("fp32") || name.contains("_f32") {
+        Some("fp32")
+    } else {
+        None
+    }
+}
+
 pub fn estimate_kv_cache_gb(context_size: u32) -> f64 {
     // Approximate quantized KV cache (q8_0) overhead for modern GQA/MoE models
     (context_size as f64 / 131_072.0) * 3.5
@@ -290,6 +317,7 @@ pub fn build_inspect_report(
     let mut mmproj_file = None;
     let mut mmproj_bytes = 0_u64;
     let mut gguf_files = Vec::new();
+    let mut weight_files: Vec<(String, u64)> = Vec::new();
     let mut weight_total_bytes = 0_u64;
 
     for e in entries {
@@ -305,12 +333,15 @@ pub fn build_inspect_report(
                 }
             } else {
                 gguf_files.push((e.path.clone(), e.size));
+                weight_files.push((e.path.clone(), e.size));
+                weight_total_bytes = weight_total_bytes.saturating_add(e.size);
             }
         } else if lower.ends_with(".safetensors")
             || lower.ends_with(".ckpt")
             || lower.ends_with(".pt")
             || lower.ends_with(".bin")
         {
+            weight_files.push((e.path.clone(), e.size));
             weight_total_bytes = weight_total_bytes.saturating_add(e.size);
         }
     }
@@ -401,42 +432,122 @@ pub fn build_inspect_report(
         };
     }
 
-    // Image / Video ComfyUI repo sizing
+    // Image / Video ComfyUI repo sizing (with multi-precision pack detection)
     let total_gb = ((weight_total_bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
-    let (fits_colab, recommended_gpu, summary) = match kind {
-        ModelKind::Image => {
-            if total_gb <= 32.0 {
-                (
-                    true,
-                    "L4".to_string(),
-                    format!("体检通过：总权重约 {total_gb:.1}GB，推荐 L4 24GB 省点卡"),
-                )
-            } else {
-                (
-                    true,
-                    "FLAGSHIP".to_string(),
-                    format!("权重较大（约 {total_gb:.1}GB），建议大卡运行"),
-                )
-            }
+    let mut present_precisions: Vec<&'static str> = Vec::new();
+    for cand in ["fp8", "int8", "w4a8", "bf16", "fp32"] {
+        if weight_files
+            .iter()
+            .any(|(p, _)| detect_comfy_precision_tag(p) == Some(cand))
+        {
+            present_precisions.push(cand);
         }
-        ModelKind::Video => (
-            total_gb <= 88.0,
-            "FLAGSHIP".to_string(),
-            format!("视频模型约 {total_gb:.1}GB，匹配 80GB/96GB 顶级大卡"),
-        ),
-        ModelKind::Llm => unreachable!(),
+    }
+
+    let mut comfy_options: Vec<HfQuantOption> = Vec::new();
+    if present_precisions.len() >= 2 {
+        for prec in &present_precisions {
+            let mut dirs_with_prec: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (path, _) in &weight_files {
+                if detect_comfy_precision_tag(path) == Some(*prec) {
+                    let top = path
+                        .split('/')
+                        .next()
+                        .filter(|_| path.contains('/'))
+                        .unwrap_or("")
+                        .to_lowercase();
+                    dirs_with_prec.insert(top);
+                }
+            }
+            let pack_bytes: u64 = weight_files
+                .iter()
+                .filter(|(path, _)| {
+                    let tag = detect_comfy_precision_tag(path);
+                    let top = path
+                        .split('/')
+                        .next()
+                        .filter(|_| path.contains('/'))
+                        .unwrap_or("")
+                        .to_lowercase();
+                    tag.is_none() || tag == Some(*prec) || !dirs_with_prec.contains(&top)
+                })
+                .map(|(_, b)| *b)
+                .sum();
+            let pack_gb = ((pack_bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
+            let est_vram = ((pack_gb * 0.65).max(8.0) * 10.0).round() / 10.0;
+            comfy_options.push(HfQuantOption {
+                filename: String::new(),
+                quant_label: prec.to_uppercase(),
+                size_gb: pack_gb,
+                est_vram_gb: est_vram,
+                fits_l4_24g: est_vram <= 23.0,
+                fits_a100_80g: est_vram <= 78.0,
+                fits_g4_96g: est_vram <= 94.0,
+            });
+        }
+        comfy_options.push(HfQuantOption {
+            filename: String::new(),
+            quant_label: "ALL".to_string(),
+            size_gb: total_gb,
+            est_vram_gb: ((total_gb * 0.5).max(12.0) * 10.0).round() / 10.0,
+            fits_l4_24g: total_gb <= 32.0,
+            fits_a100_80g: true,
+            fits_g4_96g: true,
+        });
+    }
+
+    let effective_gb = comfy_options.first().map(|o| o.size_gb).unwrap_or(total_gb);
+    let (fits_colab, recommended_gpu, summary) = if let Some(first) = comfy_options.first() {
+        let gpu = if kind == ModelKind::Image && first.size_gb <= 32.0 {
+            "L4".to_string()
+        } else {
+            "FLAGSHIP".to_string()
+        };
+        (
+            true,
+            gpu,
+            format!(
+                "检测到多精度仓库（整仓 {total_gb:.1}GB），默认按 {} 精简套装约 {:.1}GB（可在下方切换精度）",
+                first.quant_label, first.size_gb
+            ),
+        )
+    } else {
+        match kind {
+            ModelKind::Image => {
+                if total_gb <= 32.0 {
+                    (
+                        true,
+                        "L4".to_string(),
+                        format!("体检通过：总权重约 {total_gb:.1}GB，推荐 L4 24GB 省点卡"),
+                    )
+                } else {
+                    (
+                        true,
+                        "FLAGSHIP".to_string(),
+                        format!("权重较大（约 {total_gb:.1}GB），建议大卡运行"),
+                    )
+                }
+            }
+            ModelKind::Video => (
+                total_gb <= 88.0,
+                "FLAGSHIP".to_string(),
+                format!("视频模型约 {total_gb:.1}GB，匹配 80GB/96GB 顶级大卡"),
+            ),
+            ModelKind::Llm => unreachable!(),
+        }
     };
 
     HfInspectReport {
         repo_id: repo_id.to_string(),
         kind,
-        total_size_gb: total_gb,
+        total_size_gb: effective_gb,
         mmproj_file: None,
         mmproj_size_gb: 0.0,
         recommended_gpu,
         fits_colab,
         summary,
-        quant_options: Vec::new(),
+        quant_options: comfy_options,
     }
 }
 
@@ -477,20 +588,59 @@ mod tests {
                 entry_type: "file".to_string(),
             },
         ];
-        let report = build_inspect_report(
-            "test/Model-GGUF",
-            ModelKind::Llm,
-            &entries,
-            524_288,
-            true,
-        );
+        let report =
+            build_inspect_report("test/Model-GGUF", ModelKind::Llm, &entries, 524_288, true);
         assert!(report.fits_colab);
         assert_eq!(report.quant_options.len(), 2);
         assert_eq!(report.quant_options[0].quant_label, "Q8_0");
         assert!(report.quant_options[0].fits_a100_80g);
-        assert_eq!(
-            report.mmproj_file.as_deref(),
-            Some("mmproj-model-f16.gguf")
+        assert_eq!(report.mmproj_file.as_deref(), Some("mmproj-model-f16.gguf"));
+    }
+
+    #[test]
+    fn inspects_multiprecision_comfy_repo_and_builds_precision_packs() {
+        let gib = 1_073_741_824_u64;
+        let entries = vec![
+            HfTreeEntry {
+                path: "diffusion_models/qwen_image_2.1_bf16.safetensors".to_string(),
+                size: 13 * gib,
+                entry_type: "file".to_string(),
+            },
+            HfTreeEntry {
+                path: "diffusion_models/qwen_image_2.1_int8_convrot.safetensors".to_string(),
+                size: 7 * gib,
+                entry_type: "file".to_string(),
+            },
+            HfTreeEntry {
+                path: "text_encoders/qwen3vl_8b_bf16.safetensors".to_string(),
+                size: 16 * gib,
+                entry_type: "file".to_string(),
+            },
+            HfTreeEntry {
+                path: "text_encoders/qwen3vl_8b_int8_convrot.safetensors".to_string(),
+                size: 9 * gib,
+                entry_type: "file".to_string(),
+            },
+            HfTreeEntry {
+                path: "vae/qwen_image_2.1_vae_bf16.safetensors".to_string(),
+                size: gib,
+                entry_type: "file".to_string(),
+            },
+        ];
+        let report = build_inspect_report(
+            "Comfy-Org/Qwen-Image-2.1",
+            ModelKind::Image,
+            &entries,
+            524_288,
+            false,
         );
+        assert!(report.fits_colab);
+        assert_eq!(report.quant_options.len(), 3); // INT8, BF16, ALL
+        assert_eq!(report.quant_options[0].quant_label, "INT8");
+        assert!((report.quant_options[0].size_gb - 17.0).abs() < 0.2);
+        assert_eq!(report.quant_options[1].quant_label, "BF16");
+        assert!((report.quant_options[1].size_gb - 30.0).abs() < 0.2);
+        assert_eq!(report.quant_options[2].quant_label, "ALL");
+        assert!((report.quant_options[2].size_gb - 46.0).abs() < 0.2);
     }
 }

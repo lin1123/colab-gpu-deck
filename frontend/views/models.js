@@ -130,6 +130,7 @@ export function renderModelsView(root, ctx) {
             <div class="row-between mt-8">
               <span class="card-sub" style="font-family:Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.hfRepo)}</span>
               <div class="row">
+                ${m.selectedQuant ? `<span class="badge badge-blue">${esc(m.selectedQuant)}</span>` : ""}
                 <span class="card-sub">约${m.estSizeGb.toFixed(1)}GB</span>
                 <span class="badge badge-amber">${esc(m.gpuBadge)}</span>
               </div>
@@ -334,12 +335,13 @@ function openInspectModal(report, ctx) {
   const quantsHtml =
     report.quantOptions.length > 0
       ? `<div class="mt-8">
-           <div class="card-sub mb-6">选择要收录的量化文件：</div>
+           <div class="card-sub mb-6">${report.kind === "llm" ? "选择要收录的量化文件：" : "选择要收录的精度套装（多精度仓库自动精简）："}</div>
            <select id="ins-quant" class="select" style="width:100%">
              ${report.quantOptions
-               .map(
-                 (q, idx) =>
-                   `<option value="${idx}">${esc(q.quantLabel)} · ${q.sizeGb}GB（估显存 ${q.estVramGb}GB · ${q.fitsA10080g ? "A100 80G ✓" : q.fitsG496g ? "G4 96G ✓" : "超限"}）</option>`
+               .map((q, idx) =>
+                 report.kind === "llm"
+                   ? `<option value="${idx}">${esc(q.quantLabel)} · ${q.sizeGb}GB（估显存 ${q.estVramGb}GB · ${q.fitsA10080g ? "A100 80G ✓" : q.fitsG496g ? "G4 96G ✓" : "超限"}）</option>`
+                   : `<option value="${idx}">${esc(q.quantLabel)} 套装 · 约 ${q.sizeGb}GB${q.quantLabel === "ALL" ? "（整仓全部精度）" : "（自动过滤其他重复精度）"}</option>`
                )
                .join("")}
            </select>
@@ -390,7 +392,7 @@ function openInspectModal(report, ctx) {
               uncensored: report.repoId.toLowerCase().includes("uncensored") ||
                 report.repoId.toLowerCase().includes("abliterated"),
               selectedQuant: chosenQuant ? chosenQuant.quantLabel : null,
-              ggufFile: chosenQuant ? chosenQuant.filename : null,
+              ggufFile: report.kind === "llm" && chosenQuant ? chosenQuant.filename : null,
               mmprojFile: report.mmprojFile,
               paramLabel: null,
             },

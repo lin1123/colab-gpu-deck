@@ -62,7 +62,7 @@ pub fn build_http_client(proxy: &ProxyConfig) -> Result<Client, ColabError> {
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
-        .user_agent("ColabGPUDeck/0.1.0");
+        .user_agent("ColabGPUDeck/0.1.1");
 
     match proxy.mode.as_str() {
         "manual" if !proxy.url.trim().is_empty() => {
@@ -189,7 +189,11 @@ pub async fn refresh_access_token(
         form.push(("client_secret", client_secret));
     }
 
-    let resp = client.post(GOOGLE_TOKEN_ENDPOINT).form(&form).send().await?;
+    let resp = client
+        .post(GOOGLE_TOKEN_ENDPOINT)
+        .form(&form)
+        .send()
+        .await?;
     let status = resp.status().as_u16();
     let body = resp.text().await?;
     if status != 200 {
@@ -278,8 +282,8 @@ where
     let state_bytes: [u8; 16] = rand::thread_rng().gen();
     let state = URL_SAFE_NO_PAD.encode(state_bytes);
 
-    let mut auth_url = url::Url::parse(GOOGLE_AUTH_ENDPOINT)
-        .map_err(|e| ColabError::OAuth(e.to_string()))?;
+    let mut auth_url =
+        url::Url::parse(GOOGLE_AUTH_ENDPOINT).map_err(|e| ColabError::OAuth(e.to_string()))?;
     auth_url
         .query_pairs_mut()
         .append_pair("client_id", client_id.trim())
@@ -340,7 +344,8 @@ where
     if returned_state.as_deref() != Some(state.as_str()) {
         return Err(ColabError::OAuth("OAuth state 校验失败".to_string()));
     }
-    let code = code.ok_or_else(|| ColabError::OAuth("回调中缺少 authorization code".to_string()))?;
+    let code =
+        code.ok_or_else(|| ColabError::OAuth("回调中缺少 authorization code".to_string()))?;
 
     let mut form = vec![
         ("client_id", client_id.trim()),
@@ -353,7 +358,11 @@ where
         form.push(("client_secret", client_secret.trim()));
     }
 
-    let token_resp = client.post(GOOGLE_TOKEN_ENDPOINT).form(&form).send().await?;
+    let token_resp = client
+        .post(GOOGLE_TOKEN_ENDPOINT)
+        .form(&form)
+        .send()
+        .await?;
     let status = token_resp.status().as_u16();
     let token_body = token_resp.text().await?;
     if status != 200 {
@@ -517,9 +526,8 @@ pub async fn assign_runtime(
     accelerator: &str,
 ) -> Result<AssignedRuntime, ColabError> {
     let nbh = uuid::Uuid::new_v4().to_string().replace('-', "_");
-    let url = format!(
-        "{COLAB_TUN_BASE}/assign?nbh={nbh}&variant=GPU&accelerator={accelerator}&shape=hm"
-    );
+    let url =
+        format!("{COLAB_TUN_BASE}/assign?nbh={nbh}&variant=GPU&accelerator={accelerator}&shape=hm");
     assign_runtime_at_url(client, access_token, &url, accelerator).await
 }
 
@@ -621,12 +629,16 @@ fn parse_assigned_runtime(
     let ssh_ws_url = if proxy_url.starts_with("https://") {
         format!(
             "wss://{}/colab/ssh",
-            proxy_url.trim_start_matches("https://").trim_end_matches('/')
+            proxy_url
+                .trim_start_matches("https://")
+                .trim_end_matches('/')
         )
     } else if proxy_url.starts_with("http://") {
         format!(
             "ws://{}/colab/ssh",
-            proxy_url.trim_start_matches("http://").trim_end_matches('/')
+            proxy_url
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
         )
     } else {
         format!("wss://colab.research.google.com/tun/m/{endpoint}/colab/ssh")
@@ -656,7 +668,11 @@ pub async fn unassign_runtime(
     let get_body = get_resp.text().await?;
     let xsrf = serde_json::from_str::<serde_json::Value>(strip_xssi_prefix(&get_body))
         .ok()
-        .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(ToString::to_string));
+        .and_then(|v| {
+            v.get("token")
+                .and_then(|t| t.as_str())
+                .map(ToString::to_string)
+        });
 
     let mut req = client
         .post(&url)
@@ -707,9 +723,7 @@ mod tests {
         assert!(is_gpu_accepted(ModelKind::Llm, &policy, "NVIDIA A100-SXM4-40GB", 40960).is_err());
         assert!(is_gpu_accepted(ModelKind::Llm, &policy, "NVIDIA L4", 24576).is_err());
         assert!(is_gpu_accepted(ModelKind::Llm, &policy, "NVIDIA A100-SXM4-80GB", 81920).is_ok());
-        assert!(
-            is_gpu_accepted(ModelKind::Llm, &policy, "NVIDIA RTX PRO 6000", 98304).is_ok()
-        );
+        assert!(is_gpu_accepted(ModelKind::Llm, &policy, "NVIDIA RTX PRO 6000", 98304).is_ok());
         assert!(is_gpu_accepted(ModelKind::Image, &policy, "NVIDIA L4", 24576).is_ok());
     }
 
@@ -728,7 +742,8 @@ mod tests {
 
     #[test]
     fn strips_xssi_and_parses_user_info() {
-        let raw = ")]}'\n{\"paidComputeUnitsBalance\": 2490.7, \"eligibleGpus\": [\"L4\", \"A100\"]}";
+        let raw =
+            ")]}'\n{\"paidComputeUnitsBalance\": 2490.7, \"eligibleGpus\": [\"L4\", \"A100\"]}";
         let info = parse_user_info_json(strip_xssi_prefix(raw)).expect("parse");
         assert!((info.balance_ccu - 2490.7).abs() < 0.01);
         assert_eq!(info.eligible_gpus, vec!["L4", "A100"]);

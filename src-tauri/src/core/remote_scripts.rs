@@ -133,7 +133,7 @@ if [ ! -x "$WORKDIR/bin/llama-server" ]; then
 import json, urllib.request
 req = urllib.request.Request(
     "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
-    headers={{"User-Agent": "ColabGPUDeck/0.1.0"}},
+    headers={{"User-Agent": "ColabGPUDeck/0.1.1"}},
 )
 with urllib.request.urlopen(req, timeout=20) as resp:
     assets = json.loads(resp.read().decode("utf-8")).get("assets", [])
@@ -201,17 +201,28 @@ fi
 NEED_UPLOAD=0
 UPLOAD_TARGET=""
 GDRIVE_PREFIX="gdrive:$GDRIVE_ROOT/models/$MODEL_ID"
+IS_EXPLICIT_GDRIVE=0
 case "$HF_REPO" in
   gdrive://*)
     GDRIVE_PREFIX="gdrive:${{HF_REPO#gdrive://}}"
+    IS_EXPLICIT_GDRIVE=1
     ;;
 esac
 GCS_PREFIX="s3://$GCS_BUCKET/$MODEL_ID"
 
-if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_PREFIX" 2>/dev/null || true)" ]; then
+gdrive_cache_ready() {{
+  local target="$1"
+  if [ "$IS_EXPLICIT_GDRIVE" = "1" ]; then
+    [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$target" 2>/dev/null || true)" ]
+  else
+    [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$target/.colab_deck_complete" 2>/dev/null || true)" ]
+  fi
+}}
+
+if [ "$GDRIVE_ENABLED" = "1" ] && gdrive_cache_ready "$GDRIVE_PREFIX"; then
   echo "[Google Drive] 命中网盘模型目录 ($GDRIVE_PREFIX)，正在多线程高速拉取到本地显卡环境..."
   rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 --transfers 4 --multi-thread-streams 4 --multi-thread-cutoff 64M --drive-chunk-size 128M "$GDRIVE_PREFIX" "$MODEL_DIR"
-elif [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "gdrive:$GDRIVE_ROOT/llm_models/$MODEL_ID" 2>/dev/null || true)" ]; then
+elif [ "$GDRIVE_ENABLED" = "1" ] && [ "$IS_EXPLICIT_GDRIVE" = "0" ] && gdrive_cache_ready "gdrive:$GDRIVE_ROOT/llm_models/$MODEL_ID"; then
   GDRIVE_PREFIX="gdrive:$GDRIVE_ROOT/llm_models/$MODEL_ID"
   echo "[Google Drive] 命中网盘 LLM 目录 ($GDRIVE_PREFIX)，正在多线程高速拉取到本地显卡环境..."
   rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 --transfers 4 --multi-thread-streams 4 --multi-thread-cutoff 64M --drive-chunk-size 128M "$GDRIVE_PREFIX" "$MODEL_DIR"
@@ -327,13 +338,17 @@ if [ "$NEED_UPLOAD" = "1" ]; then
     echo "1/1|$BASE_NAME|5" > /tmp/gcs_upload.log
     if [ "$UPLOAD_TARGET" = "gdrive" ]; then
       (
-        rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_PREFIX" 2>&1 \
+        set -o pipefail
+        rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 4 --drive-chunk-size 256M --buffer-size 64M --stats 5s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_PREFIX" 2>&1 \
           | while IFS= read -r line; do
               PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
               if [ -n "$PCT" ]; then
                 echo "1/1|$BASE_NAME|$PCT" > /tmp/gcs_upload.log
               fi
             done
+        printf '{{"model_id":"%s","completed_at":"%s"}}\n' "$MODEL_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$WORKDIR/.colab_deck_complete"
+        rclone copyto --config "$RCLONE_CONF" --tpslimit 6 "$WORKDIR/.colab_deck_complete" "$GDRIVE_PREFIX/.colab_deck_complete"
+        rm -f "$WORKDIR/.colab_deck_complete"
       ) || true
     else
       s5cmd cp "$MODEL_DIR/*" "$GCS_PREFIX/" >/dev/null 2>&1 || true
@@ -346,6 +361,84 @@ echo "BOOTSTRAP_LLM_READY"
     )
 }
 
+const COMFY_SMART_DOWNLOAD_PY: &str = r#"from huggingface_hub import HfApi, snapshot_download
+import os
+
+token = os.environ.get("HF_TOKEN") or None
+repo = os.environ["HF_REPO"]
+target_dir = os.environ.get("STAGE_DIR") or os.environ["MODEL_DIR"]
+prec_req = (os.environ.get("COMFY_PRECISION") or "auto").strip().lower()
+weight_exts = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf")
+shared_dirs = {"vae", "loras", "embeddings", "upscale_models"}
+
+def detect_prec(path: str):
+    low = path.lower()
+    top = low.split("/")[0] if "/" in low else ""
+    if top in shared_dirs:
+        return None
+    name = low.rsplit("/", 1)[-1]
+    if any(k in name for k in ("fp8", "e4m3", "e5m2")):
+        return "fp8"
+    if any(k in name for k in ("int8", "q8_", "_q8")):
+        return "int8"
+    if any(k in name for k in ("w4a8", "nvfp4", "fp4", "int4", "nf4")):
+        return "w4a8"
+    if any(k in name for k in ("bf16", "fp16", "_f16")):
+        return "bf16"
+    if any(k in name for k in ("fp32", "_f32")):
+        return "fp32"
+    return None
+
+allow_patterns = None
+if prec_req not in ("all", "full"):
+    try:
+        api = HfApi(token=token)
+        tree = list(api.list_repo_tree(repo_id=repo, recursive=True))
+        files = []
+        for item in tree:
+            p = getattr(item, "path", None)
+            sz = getattr(item, "size", None)
+            if p and sz is not None:
+                files.append((p, int(sz)))
+        weight_files = [(p, sz) for p, sz in files if p.lower().endswith(weight_exts)]
+        total_bytes = sum(sz for _, sz in weight_files)
+        total_gb = total_bytes / (1024 ** 3)
+        families = []
+        for cand in ("fp8", "int8", "w4a8", "bf16", "fp32"):
+            if any(detect_prec(p) == cand for p, _ in weight_files):
+                families.append(cand)
+        if len(families) >= 2 and (prec_req != "auto" or total_gb > 40.0):
+            chosen = prec_req if prec_req in families else next((c for c in ("fp8", "int8", "bf16", "w4a8", "fp32") if c in families), families[0])
+            dirs_with_chosen = set()
+            for p, _ in weight_files:
+                if detect_prec(p) == chosen:
+                    dirs_with_chosen.add(p.split("/")[0].lower() if "/" in p else "")
+            kept = []
+            kept_bytes = 0
+            for p, sz in files:
+                if not p.lower().endswith(weight_exts):
+                    kept.append(p)
+                    continue
+                tag = detect_prec(p)
+                top = p.split("/")[0].lower() if "/" in p else ""
+                if tag is None or tag == chosen or top not in dirs_with_chosen:
+                    kept.append(p)
+                    kept_bytes += sz
+            kept_gb = kept_bytes / (1024 ** 3)
+            saved_gb = max(0.0, total_gb - kept_gb)
+            print(f"[精度过滤] 检测到多精度大仓（整仓 {total_gb:.1f}GB），按 [{chosen.upper()}] 精简为 {len(kept)}/{len(files)} 个文件（约 {kept_gb:.1f}GB，省去 {saved_gb:.1f}GB）", flush=True)
+            allow_patterns = kept
+    except Exception as e:
+        print(f"[精度过滤] 仓库目录预检跳过（回退整仓下载）: {e}", flush=True)
+
+snapshot_download(
+    repo_id=repo,
+    allow_patterns=allow_patterns,
+    local_dir=target_dir,
+    token=token,
+    max_workers=8,
+)"#;
+
 /// Generates the remote Colab bootstrap script for ComfyUI (Image / Video models) with:
 /// 1) Mutual stop of llama-server to free VRAM + fast pip install (skipping Colab's preinstalled PyTorch)
 /// 2) Google Drive (`rclone` multi-thread) or GCS (`s5cmd`) model pull & caching
@@ -355,6 +448,15 @@ pub fn build_comfy_bootstrap_script(params: &RemoteBootstrapParams<'_>) -> Strin
     let model_id = shell_escape(&params.model.id);
     let hf_repo = shell_escape(&params.model.hf_repo);
     let hf_token = shell_escape(params.hf_token.unwrap_or(""));
+    let comfy_precision = shell_escape(
+        params
+            .model
+            .selected_quant
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("auto"),
+    );
+    let comfy_download_py = COMFY_SMART_DOWNLOAD_PY;
 
     let gdrive_has_auth = params.storage_backend == "gdrive" && params.gdrive_auth.is_some();
     let gdrive_cache = gdrive_has_auth && params.gdrive.enable_cache;
@@ -396,6 +498,7 @@ set -euo pipefail
 export MODEL_ID={model_id}
 export HF_REPO={hf_repo}
 export HF_TOKEN={hf_token}
+export COMFY_PRECISION={comfy_precision}
 export GDRIVE_CACHE={gdrive_cache_flag}
 export GDRIVE_SYNC_OUTPUTS={gdrive_sync_flag}
 export GDRIVE_ROOT={gdrive_root}
@@ -449,10 +552,12 @@ mkdir -p "$MODEL_DIR" "$COMFY_DIR/input" "$COMFY_DIR/output" "$COMFY_DIR/user"
 GDRIVE_MODEL_PREFIX="gdrive:$GDRIVE_ROOT/comfy_models/$MODEL_ID"
 GDRIVE_COMFY_BASE="$GDRIVE_ROOT"
 NATIVE_COMFY_LAYOUT=0
+IS_EXPLICIT_GDRIVE=0
 case "$HF_REPO" in
   gdrive://*)
     GDRIVE_REL="${{HF_REPO#gdrive://}}"
     GDRIVE_MODEL_PREFIX="gdrive:$GDRIVE_REL"
+    IS_EXPLICIT_GDRIVE=1
     case "$GDRIVE_REL" in
       */models)
         GDRIVE_COMFY_BASE="${{GDRIVE_REL%/models}}"
@@ -494,7 +599,15 @@ NEED_UPLOAD=0
 UPLOAD_TARGET=""
 GCS_MODEL_PREFIX="s3://$GCS_BUCKET/comfy_models/$MODEL_ID"
 
-if [ "$GDRIVE_CACHE" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_MODEL_PREFIX" 2>/dev/null || true)" ]; then
+comfy_gdrive_ready() {{
+  if [ "$IS_EXPLICIT_GDRIVE" = "1" ]; then
+    [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_MODEL_PREFIX" 2>/dev/null || true)" ]
+  else
+    [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_MODEL_PREFIX/.colab_deck_complete" 2>/dev/null || true)" ]
+  fi
+}}
+
+if [ "$GDRIVE_CACHE" = "1" ] && comfy_gdrive_ready; then
   echo "[Google Drive] 命中 ComfyUI 模型目录 ($GDRIVE_MODEL_PREFIX)，正在多线程高速下载到显卡环境..."
   rclone copy --config "$RCLONE_CONF" --fast-list --tpslimit 6 --tpslimit-burst 12 --transfers 4 --multi-thread-streams 4 --multi-thread-cutoff 64M --drive-chunk-size 128M "$GDRIVE_MODEL_PREFIX" "$MODEL_DIR"
 elif [ "$GCS_ENABLED" = "1" ] && s5cmd ls "$GCS_MODEL_PREFIX/*" >/dev/null 2>&1; then
@@ -507,16 +620,9 @@ else
       exit 1
       ;;
   esac
-  echo "[HF] 首次下载 ComfyUI 模型权重..."
-  python3 - <<'PY'
-from huggingface_hub import snapshot_download
-import os
-snapshot_download(
-    repo_id=os.environ["HF_REPO"],
-    local_dir=os.environ["MODEL_DIR"],
-    token=os.environ.get("HF_TOKEN") or None,
-    max_workers=8,
-)
+  echo "[HF] 首次下载 ComfyUI 模型权重（精度策略：$COMFY_PRECISION）..."
+  python3 -u - <<'PY'
+{comfy_download_py}
 PY
   if [ "$GDRIVE_CACHE" = "1" ]; then
     NEED_UPLOAD=1
@@ -622,13 +728,17 @@ if [ "$NEED_UPLOAD" = "1" ]; then
     echo "1/1|$MODEL_ID|5" > /tmp/gcs_upload.log
     if [ "$UPLOAD_TARGET" = "gdrive" ]; then
       (
-        rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_MODEL_PREFIX" 2>&1 \
+        set -o pipefail
+        rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 4 --drive-chunk-size 256M --buffer-size 64M --stats 5s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_MODEL_PREFIX" 2>&1 \
           | while IFS= read -r line; do
               PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
               if [ -n "$PCT" ]; then
                 echo "1/1|$MODEL_ID|$PCT" > /tmp/gcs_upload.log
               fi
             done
+        printf '{{"model_id":"%s","precision":"%s","completed_at":"%s"}}\n' "$MODEL_ID" "$COMFY_PRECISION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$WORKDIR/.colab_deck_complete"
+        rclone copyto --config "$RCLONE_CONF" --tpslimit 6 "$WORKDIR/.colab_deck_complete" "$GDRIVE_MODEL_PREFIX/.colab_deck_complete"
+        rm -f "$WORKDIR/.colab_deck_complete"
       ) || true
     else
       s5cmd cp "$MODEL_DIR/*" "$GCS_MODEL_PREFIX/" >/dev/null 2>&1 || true
@@ -771,6 +881,15 @@ pub fn build_cpu_stage_model_script(params: &RemoteBootstrapParams<'_>) -> Strin
         "''".to_string()
     };
     let hf_token = shell_escape(params.hf_token.unwrap_or(""));
+    let comfy_precision = shell_escape(
+        params
+            .model
+            .selected_quant
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("auto"),
+    );
+    let comfy_download_py = COMFY_SMART_DOWNLOAD_PY;
     let est_size_gb = params.model.est_size_gb.ceil().max(1.0) as u64;
 
     let use_gdrive = params.storage_backend == "gdrive" && params.gdrive_auth.is_some();
@@ -810,6 +929,7 @@ export IS_LLM={is_llm}
 export GGUF_FILE={gguf_file}
 export MMPROJ_FILE={mmproj_file}
 export HF_TOKEN={hf_token}
+export COMFY_PRECISION={comfy_precision}
 export EST_SIZE_GB={est_size_gb}
 export GDRIVE_ENABLED={gdrive_enabled}
 export GDRIVE_ROOT={gdrive_root}
@@ -837,12 +957,13 @@ cleanup_on_exit() {{
 }}
 trap cleanup_on_exit EXIT
 
-# Emit periodic RAM/Disk telemetry every 10s to keep the streaming channel active and UI live
+# Emit periodic RAM/Disk/StageMB telemetry every 10s (leading newline prevents gluing onto tqdm \r lines)
 (
   while true; do
     MEM=$(free -m | awk '/Mem:/ {{print $3"|"$2}}')
     DISK=$(df -BG / | awk 'NR==2 {{gsub("G",""); print $3"|"$2}}')
-    printf '@@METRICS|%s|%s\n' "${{MEM:-0|0}}" "${{DISK:-0|0}}"
+    STAGE_MB=$(du -sm "$STAGE_DIR" 2>/dev/null | awk '{{print $1}}' || echo 0)
+    printf '\n@@METRICS|%s|%s|%s\n' "${{MEM:-0|0}}" "${{DISK:-0|0}}" "${{STAGE_MB:-0}}"
     sleep 10
   done
 ) &
@@ -881,15 +1002,18 @@ else
   GCS_DEST="s3://$GCS_BUCKET/comfy_models/$MODEL_ID"
 fi
 
-# 2. Skip if already cached in cloud storage
-if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_DEST" 2>/dev/null || true)" ]; then
-  echo "[CPU 搬运] 云盘中已存在 $GDRIVE_DEST，无需重复下载"
-  echo "@@STAGE|ALREADY_CACHED"
+# 2. Skip ONLY if verified complete in cloud storage (.colab_deck_complete marker prevents 0.0GB / partial folder false hits)
+if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_DEST/.colab_deck_complete" 2>/dev/null || true)" ]; then
+  echo "[CPU 搬运] 云盘中已存在完整缓存 $GDRIVE_DEST（已通过完成标记校验），无需重复下载"
+  printf '\n@@STAGE|ALREADY_CACHED\n'
   exit 0
+fi
+if [ "$GDRIVE_ENABLED" = "1" ] && [ -n "$(rclone lsf --config "$RCLONE_CONF" --tpslimit 6 "$GDRIVE_DEST" 2>/dev/null || true)" ]; then
+  echo "[CPU 搬运] 检测到云盘目录 $GDRIVE_DEST 缺少完成标记（上次可能中断或为空目录），将自动重新校验并断点补传..."
 fi
 if [ "$GCS_ENABLED" = "1" ] && s5cmd ls "$GCS_DEST/*" >/dev/null 2>&1; then
   echo "[CPU 搬运] GCS 中已存在 $GCS_DEST，无需重复下载"
-  echo "@@STAGE|ALREADY_CACHED"
+  printf '\n@@STAGE|ALREADY_CACHED\n'
   exit 0
 fi
 
@@ -899,10 +1023,11 @@ if [ "${{FREE_GB:-0}}" -lt "$EST_SIZE_GB" ]; then
   echo "[CPU 搬运] 警告：CPU 临时盘可用空间约 ${{FREE_GB}}GB，小于模型预估 ${{EST_SIZE_GB}}GB"
 fi
 
-# 4. Download weights from Hugging Face via Xet high-performance transfer (handles sharded GGUF)
-echo "@@PROGRESS|1/2|$MODEL_ID (CPU高速下载中)|15"
+# 4. Download weights from Hugging Face via Xet high-performance transfer (handles sharded GGUF & ComfyUI precision filtering)
+printf '\n@@PROGRESS|1/2|%s (CPU高速下载中)|15\n' "$MODEL_ID"
 pip -q install -U huggingface_hub hf_xet >/dev/null 2>&1 || true
 
+if [ "$IS_LLM" = "1" ]; then
 python3 -u - <<'PY'
 from huggingface_hub import hf_hub_download, snapshot_download
 import os, re
@@ -910,48 +1035,52 @@ import os, re
 token = os.environ.get("HF_TOKEN") or None
 repo = os.environ["HF_REPO"]
 stage_dir = os.environ["STAGE_DIR"]
-
-if os.environ["IS_LLM"] == "1":
-    gguf = os.environ.get("GGUF_FILE") or "model.Q8_0.gguf"
-    m = re.match(r"^(.*)-\d{{5}}-of-\d{{5}}\.gguf$", gguf, re.IGNORECASE)
-    if m:
-        prefix = m.group(1)
-        print(f"[CPU 搬运] 正在下载分片 GGUF: {{repo}} / {{prefix}}-*-of-*.gguf ...", flush=True)
-        snapshot_download(repo_id=repo, allow_patterns=[f"{{prefix}}-*-of-*.gguf"], local_dir=stage_dir, token=token, max_workers=8)
-    else:
-        print(f"[CPU 搬运] 正在下载 {{repo}} / {{gguf}} ...", flush=True)
-        hf_hub_download(repo_id=repo, filename=gguf, local_dir=stage_dir, token=token)
-    if os.environ.get("MMPROJ_FILE"):
-        try:
-            hf_hub_download(repo_id=repo, filename=os.environ["MMPROJ_FILE"], local_dir=stage_dir, token=token)
-        except Exception as e:
-            print("mmproj skip:", e, flush=True)
+gguf = os.environ.get("GGUF_FILE") or "model.Q8_0.gguf"
+m = re.match(r"^(.*)-\d{{5}}-of-\d{{5}}\.gguf$", gguf, re.IGNORECASE)
+if m:
+    prefix = m.group(1)
+    print(f"[CPU 搬运] 正在下载分片 GGUF: {{repo}} / {{prefix}}-*-of-*.gguf ...", flush=True)
+    snapshot_download(repo_id=repo, allow_patterns=[f"{{prefix}}-*-of-*.gguf"], local_dir=stage_dir, token=token, max_workers=8)
 else:
-    print(f"[CPU 搬运] 正在下载 ComfyUI 仓库 {{repo}} ...", flush=True)
-    snapshot_download(repo_id=repo, local_dir=stage_dir, token=token, max_workers=8)
+    print(f"[CPU 搬运] 正在下载 {{repo}} / {{gguf}} ...", flush=True)
+    hf_hub_download(repo_id=repo, filename=gguf, local_dir=stage_dir, token=token)
+if os.environ.get("MMPROJ_FILE"):
+    try:
+        hf_hub_download(repo_id=repo, filename=os.environ["MMPROJ_FILE"], local_dir=stage_dir, token=token)
+    except Exception as e:
+        print("mmproj skip:", e, flush=True)
 PY
+else
+echo "[CPU 搬运] 正在分析并下载 ComfyUI 仓库 $HF_REPO（精度策略：$COMFY_PRECISION）..."
+python3 -u - <<'PY'
+{comfy_download_py}
+PY
+fi
 
 # 5. Upload staged weights to Google Drive (256M chunks, real live percentage) or GCS
-echo "@@PROGRESS|2/2|$MODEL_ID (CPU上传云盘中)|0"
+printf '\n@@PROGRESS|2/2|%s (CPU上传云盘中)|0\n' "$MODEL_ID"
 if [ "$GDRIVE_ENABLED" = "1" ]; then
   echo "[CPU 搬运] 开始通过 Google 内网上传到 $GDRIVE_DEST ..."
   set -o pipefail
-  rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 4 --drive-chunk-size 256M --buffer-size 64M --stats 3s --stats-one-line -v "$STAGE_DIR" "$GDRIVE_DEST" 2>&1 \
+  rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 4 --drive-chunk-size 256M --buffer-size 64M --stats 5s --stats-one-line -v "$STAGE_DIR" "$GDRIVE_DEST" 2>&1 \
     | while IFS= read -r line; do
         PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
         if [ -n "$PCT" ]; then
-          echo "@@PROGRESS|2/2|$MODEL_ID (上传云盘中)|$PCT"
+          printf '\n@@PROGRESS|2/2|%s (上传云盘中)|%s\n' "$MODEL_ID" "$PCT"
         fi
       done
+  printf '{{"model_id":"%s","precision":"%s","completed_at":"%s"}}\n' "$MODEL_ID" "$COMFY_PRECISION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$WORKDIR/.colab_deck_complete"
+  rclone copyto --config "$RCLONE_CONF" --tpslimit 6 "$WORKDIR/.colab_deck_complete" "$GDRIVE_DEST/.colab_deck_complete"
+  rm -f "$WORKDIR/.colab_deck_complete"
 else
   echo "[CPU 搬运] 开始上传到 $GCS_DEST ..."
   s5cmd cp "$STAGE_DIR/*" "$GCS_DEST/"
 fi
 
-echo "@@PROGRESS|2/2|$MODEL_ID (入盘完成)|100"
+printf '\n@@PROGRESS|2/2|%s (入盘完成)|100\n' "$MODEL_ID"
 rm -rf "$STAGE_DIR"
-echo "@@STAGE|DONE"
-echo "[CPU 搬运] 全部权重已安全存入云盘"
+printf '\n@@STAGE|DONE\n'
+echo "[CPU 搬运] 全部权重已安全存入云盘并写入完成校验标记"
 "#
     )
 }
@@ -1141,6 +1270,8 @@ mod tests {
         assert!(script.contains("GDRIVE_ENABLED=1"));
         assert!(script.contains("--drive-chunk-size 256M"));
         assert!(script.contains("--stats-one-line"));
+        assert!(script.contains(".colab_deck_complete"));
+        assert!(script.contains("COMFY_PRECISION="));
         assert!(script.contains("@@STAGE|DONE"));
         assert!(script.contains("rm -f \"$RCLONE_CONF\""));
         assert!(CPU_TELEMETRY_AND_STATUS_CMD.contains("---CPUSTAGE---"));

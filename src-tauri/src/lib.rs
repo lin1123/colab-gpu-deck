@@ -4,7 +4,9 @@ use crate::core::colab_api::{
     self, build_http_client, candidate_accelerators, default_burn_rate_for_gpu, is_gpu_accepted,
     next_poll_delay_secs,
 };
-use crate::core::colab_cli::{self, CliAuthStart, CliPortForwardHandle, CliUsageInfo, PendingCliAuth};
+use crate::core::colab_cli::{
+    self, CliAuthStart, CliPortForwardHandle, CliUsageInfo, PendingCliAuth,
+};
 use crate::core::gcs_store::{self, GcsBucketStats};
 use crate::core::gdrive_store::{self, GdriveDiscoveredModel, GdriveStats};
 use crate::core::hf_hub::{self, HfInspectReport, HfSearchResult};
@@ -26,6 +28,7 @@ use crate::core::vault::Vault;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -43,6 +46,7 @@ pub struct ActiveSessionHandle {
     pub session_name: Option<String>,
     pub tunnel: Option<Arc<Mutex<CliPortForwardHandle>>>,
     pub worker_task: Option<JoinHandle<()>>,
+    pub cancel_requested: Arc<AtomicBool>,
     pub started_at: Instant,
     pub burn_rate_per_hour: f64,
 }
@@ -590,7 +594,10 @@ async fn scan_gdrive_models(
         .map_err(|e| format!("扫描 Google Drive 模型目录失败: {e}"))?;
     state.logger.info(
         "云盘",
-        format!("已从 Google Drive ({folder}) 扫描到 {} 个大模型目录", models.len()),
+        format!(
+            "已从 Google Drive ({folder}) 扫描到 {} 个大模型目录",
+            models.len()
+        ),
     );
     Ok(models)
 }
@@ -613,7 +620,10 @@ async fn sync_comfy_outputs_now(
         .map_err(|e| format!("执行云盘同步失败: {e}"))?;
 
     if out.contains("NO_SYNC_SCRIPT") {
-        return Err("当前会话未启用 Google Drive 作品自动同步，请先在「配置」页绑定网盘并勾选同步".to_string());
+        return Err(
+            "当前会话未启用 Google Drive 作品自动同步，请先在「配置」页绑定网盘并勾选同步"
+                .to_string(),
+        );
     }
     if let Some(status) = out.lines().rev().find_map(parse_output_sync_line) {
         let msg = format!(
@@ -830,9 +840,10 @@ async fn add_custom_model(
             .map_err(|e| format!("保存模型库失败: {e}"))?;
         cfg.models.clone()
     };
-    state
-        .logger
-        .info("模型库", format!("已添加模型：{} ({})", model.name, model.hf_repo));
+    state.logger.info(
+        "模型库",
+        format!("已添加模型：{} ({})", model.name, model.hf_repo),
+    );
     state.emit_config(&app).await;
     Ok(models)
 }
@@ -880,7 +891,9 @@ async fn start_colab_cli_auth(
         .await
         .map_err(|e| {
             let msg = e.to_string();
-            state.logger.warn("账号", format!("启动官方 CLI 授权失败: {msg}"));
+            state
+                .logger
+                .warn("账号", format!("启动官方 CLI 授权失败: {msg}"));
             msg
         })? {
         CliAuthStart::AlreadyAuthenticated(usage) => {
@@ -904,13 +917,15 @@ async fn start_colab_cli_auth(
                 *slot = Some(*pending);
             }
             if let Err(e) = app.opener().open_url(&auth_url, None::<&str>) {
-                state
-                    .logger
-                    .warn("账号", format!("自动拉起浏览器失败，请手动复制弹窗中的授权链接: {e}"));
+                state.logger.warn(
+                    "账号",
+                    format!("自动拉起浏览器失败，请手动复制弹窗中的授权链接: {e}"),
+                );
             } else {
-                state
-                    .logger
-                    .info("账号", "已自动打开 Google 官方授权页，请在浏览器同意后复制授权码粘贴回弹窗");
+                state.logger.info(
+                    "账号",
+                    "已自动打开 Google 官方授权页，请在浏览器同意后复制授权码粘贴回弹窗",
+                );
             }
             Ok(CliAuthStartResponse {
                 status: "needs_code".to_string(),
@@ -931,7 +946,9 @@ async fn submit_colab_cli_auth_code(
         let mut slot = state.pending_cli_auth.lock().await;
         slot.take()
     }
-    .ok_or_else(|| "当前没有等待中的授权会话，请先点击「打开 Google 授权页」重新发起".to_string())?;
+    .ok_or_else(|| {
+        "当前没有等待中的授权会话，请先点击「打开 Google 授权页」重新发起".to_string()
+    })?;
 
     state
         .logger
@@ -993,13 +1010,11 @@ async fn add_google_account_oauth(
 }
 
 #[tauri::command]
-async fn import_account_refresh_token(
+async fn update_cli_account_label(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     email: String,
-    refresh_token: String,
 ) -> Result<AccountRecord, String> {
-    let _ = refresh_token;
     let label = email.trim().to_string();
     if !label.is_empty() {
         let mut cfg = state.config.write().await;
@@ -1031,15 +1046,14 @@ async fn apply_cli_usage_to_account(
 
     let updated = {
         let mut cfg = state.config.write().await;
-        let idx = cfg
-            .accounts
-            .iter()
-            .position(|a| a.is_active)
-            .or_else(|| {
-                cfg.accounts
-                    .iter()
-                    .position(|a| a.id == COLAB_CLI_ACCOUNT_ID)
-            });
+        let idx = cfg.accounts.iter().position(|a| a.is_active).or_else(|| {
+            cfg.accounts
+                .iter()
+                .position(|a| a.id == COLAB_CLI_ACCOUNT_ID)
+        });
+        for account in &mut cfg.accounts {
+            account.is_active = false;
+        }
 
         let rec = if let Some(i) = idx {
             let acc = &mut cfg.accounts[i];
@@ -1115,41 +1129,22 @@ async fn refresh_all_accounts(
 }
 
 #[tauri::command]
-async fn switch_active_account(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    account_id: String,
-) -> Result<Vec<AccountRecord>, String> {
-    let accounts = {
-        let mut cfg = state.config.write().await;
-        for acc in &mut cfg.accounts {
-            acc.is_active = acc.id == account_id;
-        }
-        state
-            .vault
-            .save_config(&cfg)
-            .map_err(|e| format!("保存配置失败: {e}"))?;
-        cfg.accounts.clone()
-    };
-    if let Some(active) = accounts.iter().find(|a| a.is_active) {
-        state
-            .logger
-            .info("账号", format!("已切换当前显示账号为 {}", active.email));
-        let mut tel = state.telemetry.write().await;
-        tel.account_balance_ccu = active.balance_ccu;
-    }
-    state.emit_config(&app).await;
-    state.emit_telemetry(&app).await;
-    Ok(accounts)
-}
-
-#[tauri::command]
 async fn stop_account_machines(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> Result<String, String> {
-    let _ = account_id;
+    let selected = {
+        let cfg = state.config.read().await;
+        cfg.accounts
+            .iter()
+            .find(|account| account.id == account_id)
+            .cloned()
+            .ok_or_else(|| "找不到所选的本地账号记录".to_string())?
+    };
+    if !selected.is_active {
+        return Err("官方 Colab CLI 使用单一登录态，请先切换到当前 CLI 登录账号".to_string());
+    }
     let proxy = state.config.read().await.proxy.clone();
     teardown_local_session(&app, &state).await;
     let out = colab_cli::stop_all_sessions(&proxy)
@@ -1157,9 +1152,9 @@ async fn stop_account_machines(
         .map_err(|e| e.to_string())?;
     let _ = sync_cli_account(&app, &state, true).await;
     let msg = if out.is_empty() {
-        "已通过官方 Colab CLI 关停全部在线实例".to_string()
+        "已通过官方 Colab CLI 关停当前登录态下的全部在线实例".to_string()
     } else {
-        format!("已关停全部实例：{out}")
+        format!("已关停当前登录态下的实例：{out}")
     };
     state.logger.info("账号", &msg);
     Ok(msg)
@@ -1171,17 +1166,28 @@ async fn delete_account(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> Result<Vec<AccountRecord>, String> {
-    let proxy = state.config.read().await.proxy.clone();
-    let _ = colab_cli::logout(&proxy).await;
+    let is_active = state
+        .config
+        .read()
+        .await
+        .accounts
+        .iter()
+        .find(|account| account.id == account_id)
+        .map(|account| account.is_active)
+        .ok_or_else(|| "找不到要移除的本地账号记录".to_string())?;
+    if is_active {
+        if state.session.lock().await.is_some() {
+            teardown_local_session(&app, &state).await;
+        }
+        let proxy = state.config.read().await.proxy.clone();
+        colab_cli::logout(&proxy)
+            .await
+            .map_err(|e| format!("退出官方 Colab CLI 登录失败: {e}"))?;
+    }
     let _ = state.vault.delete_account_refresh_token(&account_id);
     let accounts = {
         let mut cfg = state.config.write().await;
         cfg.accounts.retain(|a| a.id != account_id);
-        if !cfg.accounts.iter().any(|a| a.is_active) {
-            if let Some(first) = cfg.accounts.first_mut() {
-                first.is_active = true;
-            }
-        }
         state
             .vault
             .save_config(&cfg)
@@ -1196,10 +1202,7 @@ async fn delete_account(
 }
 
 #[tauri::command]
-async fn start_session(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+async fn start_session(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<String, String> {
     {
         let sess = state.session.lock().await;
         if sess.is_some() {
@@ -1221,17 +1224,22 @@ async fn start_session(
 
     let state_arc = Arc::clone(&state);
     let app_clone = app.clone();
-
-    let worker = tokio::spawn(async move {
-        run_provision_and_monitor_loop(app_clone, state_arc, selected_model).await;
-    });
+    let cancel_requested = Arc::new(AtomicBool::new(false));
 
     {
         let mut sess = state.session.lock().await;
+        if sess.is_some() {
+            return Err("当前已有任务运行或正在抢卡中，请先停止后再启动".to_string());
+        }
+        let worker = tokio::spawn(async move {
+            run_provision_and_monitor_loop(app_clone, state_arc, selected_model, cancel_requested)
+                .await;
+        });
         *sess = Some(ActiveSessionHandle {
             session_name: None,
             tunnel: None,
             worker_task: Some(worker),
+            cancel_requested: Arc::clone(&cancel_requested),
             started_at: Instant::now(),
             burn_rate_per_hour: 0.0,
         });
@@ -1287,8 +1295,7 @@ async fn stage_model_via_cpu(
         .cloned()
         .ok_or_else(|| "请先选择一个有效模型".to_string())?;
 
-    if selected_model.hf_repo.trim().is_empty() || selected_model.hf_repo.starts_with("gdrive://")
-    {
+    if selected_model.hf_repo.trim().is_empty() || selected_model.hf_repo.starts_with("gdrive://") {
         return Err(
             "该模型权重已在 Google 云端硬盘中，无需 CPU 搬运，直接点击「一键抢卡启动」切显卡部署即可"
                 .to_string(),
@@ -1312,17 +1319,28 @@ async fn stage_model_via_cpu(
     let auto_gpu = auto_switch_to_gpu.unwrap_or(false);
     let state_arc = Arc::clone(&state);
     let app_clone = app.clone();
-
-    let worker = tokio::spawn(async move {
-        run_cpu_stage_worker(app_clone, state_arc, selected_model, auto_gpu).await;
-    });
+    let cancel_requested = Arc::new(AtomicBool::new(false));
 
     {
         let mut sess = state.session.lock().await;
+        if sess.is_some() {
+            return Err("当前已有任务运行或正在搬运/抢卡中，请先停止后再操作".to_string());
+        }
+        let worker = tokio::spawn(async move {
+            run_cpu_stage_worker(
+                app_clone,
+                state_arc,
+                selected_model,
+                auto_gpu,
+                cancel_requested,
+            )
+            .await;
+        });
         *sess = Some(ActiveSessionHandle {
             session_name: None,
             tunnel: None,
             worker_task: Some(worker),
+            cancel_requested: Arc::clone(&cancel_requested),
             started_at: Instant::now(),
             burn_rate_per_hour: 0.07,
         });
@@ -1353,6 +1371,7 @@ async fn run_cpu_stage_worker(
     state: Arc<AppState>,
     model: ModelItem,
     auto_switch_to_gpu: bool,
+    cancel_requested: Arc<AtomicBool>,
 ) {
     const MAX_CPU_ATTEMPTS: u32 = 3;
 
@@ -1360,8 +1379,13 @@ async fn run_cpu_stage_worker(
     let client = match state.http_client(&cfg.proxy).await {
         Ok(c) => c,
         Err(e) => {
-            abort_failed_session(&app, &state, "CPU 搬运失败", &format!("HTTP 初始化失败: {e}"))
-                .await;
+            abort_failed_session(
+                &app,
+                &state,
+                "CPU 搬运失败",
+                &format!("HTTP 初始化失败: {e}"),
+            )
+            .await;
             return;
         }
     };
@@ -1370,6 +1394,10 @@ async fn run_cpu_stage_worker(
     let mut created = false;
 
     for attempt in 1..=MAX_CPU_ATTEMPTS {
+        if cancel_requested.load(Ordering::Relaxed) {
+            abort_failed_session(&app, &state, "任务已取消", "CPU 搬运任务已取消").await;
+            return;
+        }
         state.logger.info(
             "云盘",
             format!("第 {attempt}/{MAX_CPU_ATTEMPTS} 次通过官方 Colab CLI 申请 CPU 实例 ({sess_name})..."),
@@ -1380,6 +1408,14 @@ async fn run_cpu_stage_worker(
                     state.logger.info("云盘", &out);
                 }
                 created = true;
+                {
+                    let mut sess = state.session.lock().await;
+                    if let Some(handle) = sess.as_mut() {
+                        handle.session_name = Some(sess_name.clone());
+                        handle.burn_rate_per_hour = 0.07;
+                        handle.started_at = Instant::now();
+                    }
+                }
                 break;
             }
             Err(e) => {
@@ -1393,8 +1429,9 @@ async fn run_cpu_stage_worker(
                 }
             }
         }
-        if attempt < MAX_CPU_ATTEMPTS {
-            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        if attempt < MAX_CPU_ATTEMPTS && wait_for_cancel(&cancel_requested, 15).await {
+            abort_failed_session(&app, &state, "任务已取消", "CPU 搬运任务已取消").await;
+            return;
         }
     }
 
@@ -1429,9 +1466,7 @@ async fn run_cpu_stage_worker(
             gcs: &cfg.gcs,
             gdrive: &cfg.gdrive,
             hf_token: hf_token.as_deref(),
-            gcs_hmac: gcs_hmac
-                .as_ref()
-                .map(|(a, s)| (a.as_str(), s.as_str())),
+            gcs_hmac: gcs_hmac.as_ref().map(|(a, s)| (a.as_str(), s.as_str())),
             gdrive_auth: gdrive_auth.as_ref().map(OwnedGdriveAuth::as_borrowed),
         };
         build_cpu_stage_model_script(&params)
@@ -1447,6 +1482,11 @@ async fn run_cpu_stage_worker(
     }
     state.emit_telemetry(&app).await;
 
+    if cancel_requested.load(Ordering::Relaxed) {
+        abort_failed_session(&app, &state, "任务已取消", "CPU 搬运任务已取消").await;
+        return;
+    }
+
     state.logger.info(
         "云盘",
         format!(
@@ -1461,36 +1501,78 @@ async fn run_cpu_stage_worker(
     let app_for_stream = app.clone();
     let consumer = tokio::spawn(async move {
         let mut already_cached = false;
+        let mut in_upload_phase = false;
         let mut last_pct: Option<u8> = None;
+        let mut last_dl_log_at = Instant::now();
+        let mut last_dl_mb: u64 = 0;
 
         while let Some(raw_line) = line_rx.recv().await {
-            let line = raw_line.trim();
-            if line.is_empty() || line.contains("__COLAB_DECK_EXIT__:") {
-                continue;
+            let (visible_prefix, marker) = split_stream_protocol_marker(&raw_line);
+            if let Some(clean_text) = visible_prefix {
+                if !clean_text.contains("__COLAB_DECK_EXIT__:") {
+                    state_for_stream.logger.info("云盘", clean_text);
+                }
             }
-            if let Some(rest) = line.strip_prefix("@@METRICS|") {
+
+            let Some(marker) = marker else {
+                continue;
+            };
+            if let Some(rest) = marker.strip_prefix("@@METRICS|") {
                 let parts: Vec<&str> = rest.split('|').collect();
                 if parts.len() >= 4 {
                     let ram_used = parts[0].parse::<f64>().unwrap_or(0.0);
                     let ram_total = parts[1].parse::<f64>().unwrap_or(0.0);
                     let disk_used = parts[2].parse::<f64>().unwrap_or(0.0);
                     let disk_total = parts[3].parse::<f64>().unwrap_or(0.0);
+                    let stage_mb = parts
+                        .get(4)
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
                     let elapsed = started.elapsed().as_secs();
                     let cost = ((elapsed as f64 / 3600.0) * 0.07 * 100.0).round() / 100.0;
+                    let ram_used_gb = ((ram_used / 1024.0) * 10.0).round() / 10.0;
+                    let ram_total_gb = ((ram_total / 1024.0) * 10.0).round() / 10.0;
                     {
                         let mut tel = state_for_stream.telemetry.write().await;
-                        tel.ram_used_gb = ((ram_used / 1024.0) * 10.0).round() / 10.0;
-                        tel.ram_total_gb = ((ram_total / 1024.0) * 10.0).round() / 10.0;
+                        tel.ram_used_gb = ram_used_gb;
+                        tel.ram_total_gb = ram_total_gb;
                         tel.disk_used_gb = disk_used;
                         tel.disk_total_gb = disk_total;
                         tel.session_elapsed_secs = elapsed;
                         tel.session_cost_ccu = cost;
                     }
                     state_for_stream.emit_telemetry(&app_for_stream).await;
+
+                    if !in_upload_phase && stage_mb > 0 {
+                        let since_last = last_dl_log_at.elapsed().as_secs_f64();
+                        if since_last >= 30.0 {
+                            let written_gb = stage_mb as f64 / 1024.0;
+                            let delta_mb = stage_mb.saturating_sub(last_dl_mb);
+                            let speed_mb_s = delta_mb as f64 / since_last.max(1.0);
+                            last_dl_log_at = Instant::now();
+                            last_dl_mb = stage_mb;
+                            if delta_mb > 0 {
+                                state_for_stream.logger.info(
+                                    "云盘",
+                                    format!(
+                                        "正在下载权重：本地已写入 {written_gb:.2} GB（近 {:.0} 秒均速 {speed_mb_s:.1} MB/s，内存 {ram_used_gb:.1}/{ram_total_gb:.1} GB）",
+                                        since_last
+                                    ),
+                                );
+                            } else {
+                                state_for_stream.logger.info(
+                                    "云盘",
+                                    format!(
+                                        "正在下载/校验权重：本地已写入 {written_gb:.2} GB（内存 {ram_used_gb:.1}/{ram_total_gb:.1} GB）"
+                                    ),
+                                );
+                            }
+                        }
+                    }
                 }
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("@@PROGRESS|") {
+            if let Some(rest) = marker.strip_prefix("@@PROGRESS|") {
                 let parts: Vec<&str> = rest.split('|').collect();
                 if parts.len() >= 3 {
                     let (file_index, file_total) = parts[0]
@@ -1502,6 +1584,9 @@ async fn run_cpu_stage_worker(
                             )
                         })
                         .unwrap_or((1, 1));
+                    if file_index >= 2 {
+                        in_upload_phase = true;
+                    }
                     let item_label = parts[1].to_string();
                     let percent = parts[2].parse::<u8>().unwrap_or(0).min(100);
                     let elapsed = started.elapsed().as_secs();
@@ -1519,7 +1604,9 @@ async fn run_cpu_stage_worker(
                         tel.session_cost_ccu = cost;
                     }
                     state_for_stream.emit_telemetry(&app_for_stream).await;
-                    if last_pct.map(|p| percent >= p.saturating_add(10)).unwrap_or(true)
+                    if last_pct
+                        .map(|p| percent >= p.saturating_add(10))
+                        .unwrap_or(true)
                         && percent > 0
                     {
                         last_pct = Some(percent);
@@ -1530,14 +1617,9 @@ async fn run_cpu_stage_worker(
                 }
                 continue;
             }
-            if line == "@@STAGE|ALREADY_CACHED" {
+            if marker == "@@STAGE|ALREADY_CACHED" {
                 already_cached = true;
-                continue;
             }
-            if line.starts_with("@@STAGE|") {
-                continue;
-            }
-            state_for_stream.logger.info("云盘", line);
         }
 
         already_cached
@@ -1559,21 +1641,22 @@ async fn run_cpu_stage_worker(
         Err(e) => (false, format!("CPU 搬运失败: {e}")),
     };
 
-    {
-        let mut sess = state.session.lock().await;
-        if let Some(handle) = sess.as_mut() {
-            handle.session_name = None;
-        }
-    }
     match colab_cli::stop_session(&cfg.proxy, &sess_name).await {
-        Ok(()) => state.logger.info(
-            "云盘",
-            format!("CPU 搬运实例 {sess_name} 已通过官方 CLI 自动关机释放"),
-        ),
-        Err(e) => state.logger.error(
-            "云盘",
-            format!("释放 CPU 实例 {sess_name} 失败，请在 Colab 核验: {e}"),
-        ),
+        Ok(()) => {
+            clear_registered_session(&state, &sess_name).await;
+            state.logger.info(
+                "云盘",
+                format!("CPU 搬运实例 {sess_name} 已通过官方 CLI 自动关机释放"),
+            );
+        }
+        Err(e) => {
+            state.logger.error(
+                "云盘",
+                format!("释放 CPU 实例 {sess_name} 失败，请在 Colab 核验: {e}"),
+            );
+            abort_failed_session(&app, &state, "CPU 实例释放失败", &e.to_string()).await;
+            return;
+        }
     }
 
     if stage_ok && cfg.storage_backend == "gdrive" && cfg.gdrive.token_configured {
@@ -1622,13 +1705,14 @@ async fn run_cpu_stage_worker(
         tel.gcs_upload = None;
     }
     state.emit_telemetry(&app).await;
-    run_provision_and_monitor_loop(app, state, model).await;
+    run_provision_and_monitor_loop(app, state, model, cancel_requested).await;
 }
 
 async fn run_provision_and_monitor_loop(
     app: AppHandle,
     state: Arc<AppState>,
     model: ModelItem,
+    cancel_requested: Arc<AtomicBool>,
 ) {
     const MAX_POLL_ROUNDS: u32 = 6;
     const MAX_BLIND_BOX_REJECTIONS: u32 = 3;
@@ -1638,8 +1722,13 @@ async fn run_provision_and_monitor_loop(
     let client = match state.http_client(&cfg.proxy).await {
         Ok(c) => c,
         Err(e) => {
-            abort_failed_session(&app, &state, "初始化失败", &format!("HTTP 客户端初始化失败: {e}"))
-                .await;
+            abort_failed_session(
+                &app,
+                &state,
+                "初始化失败",
+                &format!("HTTP 客户端初始化失败: {e}"),
+            )
+            .await;
             return;
         }
     };
@@ -1659,6 +1748,10 @@ async fn run_provision_and_monitor_loop(
     let mut established: Option<(String, String, u64)> = None;
 
     while established.is_none() {
+        if cancel_requested.load(Ordering::Relaxed) {
+            abort_failed_session(&app, &state, "任务已取消", "GPU 申卡任务已取消").await;
+            return;
+        }
         if round >= MAX_POLL_ROUNDS {
             let msg = format!(
                 "已连续尝试 {MAX_POLL_ROUNDS} 轮仍未分配到目标显卡，已自动停止轮询，请稍后手动重试"
@@ -1670,18 +1763,44 @@ async fn run_provision_and_monitor_loop(
         round += 1;
 
         for (idx, acc) in candidates.iter().enumerate() {
-            if idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if cancel_requested.load(Ordering::Relaxed) {
+                abort_failed_session(&app, &state, "任务已取消", "GPU 申卡任务已取消").await;
+                return;
+            }
+            if idx > 0 && wait_for_cancel(&cancel_requested, 5).await {
+                abort_failed_session(&app, &state, "任务已取消", "GPU 申卡任务已取消").await;
+                return;
             }
             let sess_name = format!("deck-gpu-{}", &uuid::Uuid::new_v4().to_string()[..6]);
             let high_mem = acc.eq_ignore_ascii_case("A100") || acc.eq_ignore_ascii_case("T4");
             state.logger.info(
                 "抢卡",
-                format!("第 {round}/{MAX_POLL_ROUNDS} 轮通过官方 CLI 申请 {acc} 实例 ({sess_name})..."),
+                format!(
+                    "第 {round}/{MAX_POLL_ROUNDS} 轮通过官方 CLI 申请 {acc} 实例 ({sess_name})..."
+                ),
             );
             match colab_cli::create_session(&cfg.proxy, &sess_name, Some(acc), high_mem).await {
                 Ok(out) => {
                     consecutive_503 = 0;
+                    {
+                        let mut sess = state.session.lock().await;
+                        if let Some(handle) = sess.as_mut() {
+                            handle.session_name = Some(sess_name.clone());
+                            handle.burn_rate_per_hour = default_burn_rate_for_gpu(acc);
+                            handle.started_at = Instant::now();
+                        }
+                    }
+                    if cancel_requested.load(Ordering::Relaxed) {
+                        if colab_cli::stop_session(&cfg.proxy, &sess_name)
+                            .await
+                            .is_ok()
+                        {
+                            clear_registered_session(&state, &sess_name).await;
+                        }
+                        abort_failed_session(&app, &state, "任务已取消", "GPU 申卡任务已取消")
+                            .await;
+                        return;
+                    }
                     if !out.is_empty() {
                         state.logger.info("抢卡", &out);
                     }
@@ -1707,14 +1826,33 @@ async fn run_provision_and_monitor_loop(
                             ) {
                                 blind_box_rejections += 1;
                                 state.logger.warn("抢卡", &reason);
-                                let _ = colab_cli::stop_session(&cfg.proxy, &sess_name).await;
+                                let stop_ok = colab_cli::stop_session(&cfg.proxy, &sess_name)
+                                    .await
+                                    .is_ok();
+                                if stop_ok {
+                                    clear_registered_session(&state, &sess_name).await;
+                                } else {
+                                    abort_failed_session(
+                                        &app,
+                                        &state,
+                                        "实例释放失败",
+                                        "拒收显卡后无法确认实例已关停，请在 Colab 核验",
+                                    )
+                                    .await;
+                                    return;
+                                }
                                 if blind_box_rejections >= MAX_BLIND_BOX_REJECTIONS {
                                     let msg = format!(
                                         "连续拒收盲盒小卡达上限（{MAX_BLIND_BOX_REJECTIONS} 次），已自动停止"
                                     );
                                     state.logger.warn("合规", &msg);
-                                    abort_failed_session(&app, &state, "已停止申卡（防风控）", &msg)
-                                        .await;
+                                    abort_failed_session(
+                                        &app,
+                                        &state,
+                                        "已停止申卡（防风控）",
+                                        &msg,
+                                    )
+                                    .await;
                                     return;
                                 }
                                 continue;
@@ -1731,8 +1869,24 @@ async fn run_provision_and_monitor_loop(
                             break;
                         }
                         Err(e) => {
-                            state.logger.warn("抢卡", format!("验卡探针失败，释放实例后重试: {e}"));
-                            let _ = colab_cli::stop_session(&cfg.proxy, &sess_name).await;
+                            state
+                                .logger
+                                .warn("抢卡", format!("验卡探针失败，释放实例后重试: {e}"));
+                            if colab_cli::stop_session(&cfg.proxy, &sess_name)
+                                .await
+                                .is_ok()
+                            {
+                                clear_registered_session(&state, &sess_name).await;
+                            } else {
+                                abort_failed_session(
+                                    &app,
+                                    &state,
+                                    "实例释放失败",
+                                    "验卡失败后无法确认实例已关停，请在 Colab 核验",
+                                )
+                                .await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -1763,7 +1917,10 @@ async fn run_provision_and_monitor_loop(
                 "抢卡",
                 format!("本轮未命中目标大卡，温和等待 {delay} 秒后继续巡逻..."),
             );
-            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            if wait_for_cancel(&cancel_requested, delay).await {
+                abort_failed_session(&app, &state, "任务已取消", "GPU 申卡任务已取消").await;
+                return;
+            }
         }
     }
 
@@ -1808,9 +1965,7 @@ async fn run_provision_and_monitor_loop(
             gcs: &cfg.gcs,
             gdrive: &cfg.gdrive,
             hf_token: hf_token.as_deref(),
-            gcs_hmac: gcs_hmac
-                .as_ref()
-                .map(|(a, s)| (a.as_str(), s.as_str())),
+            gcs_hmac: gcs_hmac.as_ref().map(|(a, s)| (a.as_str(), s.as_str())),
             gdrive_auth: gdrive_auth.as_ref().map(OwnedGdriveAuth::as_borrowed),
         };
         match model.kind {
@@ -1819,9 +1974,10 @@ async fn run_provision_and_monitor_loop(
         }
     };
 
-    state
-        .logger
-        .info("远端部署", "正在通过官方 Colab CLI 下发模型启动与健康检查脚本...");
+    state.logger.info(
+        "远端部署",
+        "正在通过官方 Colab CLI 下发模型启动与健康检查脚本...",
+    );
     match colab_cli::exec_bash(&cfg.proxy, &session_name, &script, 600).await {
         Ok((out, _)) => {
             if !out.trim().is_empty() {
@@ -1951,7 +2107,10 @@ async fn run_provision_and_monitor_loop(
     let mut consecutive_probe_errors = 0_u32;
 
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(TELEMETRY_INTERVAL_SECS)).await;
+        if wait_for_cancel(&cancel_requested, TELEMETRY_INTERVAL_SECS).await {
+            abort_failed_session(&app, &state, "任务已取消", "GPU 运行任务已取消").await;
+            return;
+        }
 
         // Auto-recover SSH port-forward tunnel once if it dropped unexpectedly
         let tunnel_alive = {
@@ -1979,9 +2138,7 @@ async fn run_provision_and_monitor_loop(
                     state.logger.info("SSH", "端口转发隧道已自动重连恢复");
                 }
                 Err(e) => {
-                    state
-                        .logger
-                        .warn("SSH", format!("端口转发重连失败: {e}"));
+                    state.logger.warn("SSH", format!("端口转发重连失败: {e}"));
                 }
             }
         }
@@ -2021,6 +2178,18 @@ async fn run_provision_and_monitor_loop(
             }
             Err(e) => {
                 consecutive_probe_errors += 1;
+                let error_text = e.to_string().to_lowercase();
+                if error_text.contains("404")
+                    || error_text.contains("401")
+                    || error_text.contains("not found")
+                    || error_text.contains("session") && error_text.contains("lost")
+                {
+                    let msg =
+                        "官方 CLI 已报告云端实例不存在或会话失效，正在停止本地任务并释放计费状态";
+                    state.logger.error("SSH", format!("{msg}: {e}"));
+                    abort_failed_session(&app, &state, "云端会话已失效", msg).await;
+                    return;
+                }
                 state.logger.warn(
                     "SSH",
                     format!("在线遥测探针失败 ({consecutive_probe_errors}/3): {e}"),
@@ -2041,15 +2210,30 @@ async fn run_provision_and_monitor_loop(
     }
 }
 
-async fn abort_failed_session(
-    app: &AppHandle,
-    state: &Arc<AppState>,
-    title: &str,
-    subtitle: &str,
-) {
-    {
+async fn abort_failed_session(app: &AppHandle, state: &Arc<AppState>, title: &str, subtitle: &str) {
+    let taken = {
         let mut sess = state.session.lock().await;
-        sess.take();
+        sess.take()
+    };
+    state.gateway.set_upstream(None, None);
+
+    if let Some(handle) = taken {
+        if let Some(tunnel) = handle.tunnel {
+            let mut tunnel = tunnel.lock().await;
+            tunnel.close().await;
+        }
+        if let Some(session_name) = handle.session_name {
+            let proxy = state.config.read().await.proxy.clone();
+            match colab_cli::stop_session(&proxy, &session_name).await {
+                Ok(()) => state
+                    .logger
+                    .info("抢卡", format!("失败清理已释放远端实例 {session_name}")),
+                Err(e) => state.logger.error(
+                    "抢卡",
+                    format!("失败清理无法释放远端实例 {session_name}: {e}"),
+                ),
+            }
+        }
     }
     {
         let mut tel = state.telemetry.write().await;
@@ -2063,6 +2247,29 @@ async fn abort_failed_session(
         };
     }
     state.emit_telemetry(app).await;
+}
+
+async fn wait_for_cancel(cancel_requested: &AtomicBool, seconds: u64) -> bool {
+    for _ in 0..seconds {
+        if cancel_requested.load(Ordering::Relaxed) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    cancel_requested.load(Ordering::Relaxed)
+}
+
+async fn clear_registered_session(state: &Arc<AppState>, session_name: &str) {
+    let mut sess = state.session.lock().await;
+    if sess
+        .as_ref()
+        .and_then(|handle| handle.session_name.as_deref())
+        == Some(session_name)
+    {
+        if let Some(handle) = sess.as_mut() {
+            handle.session_name = None;
+        }
+    }
 }
 
 #[tauri::command]
@@ -2104,9 +2311,7 @@ async fn hot_restart_session(
             gcs: &cfg.gcs,
             gdrive: &cfg.gdrive,
             hf_token: hf_token.as_deref(),
-            gcs_hmac: gcs_hmac
-                .as_ref()
-                .map(|(a, s)| (a.as_str(), s.as_str())),
+            gcs_hmac: gcs_hmac.as_ref().map(|(a, s)| (a.as_str(), s.as_str())),
             gdrive_auth: gdrive_auth.as_ref().map(OwnedGdriveAuth::as_borrowed),
         };
         match model.kind {
@@ -2117,7 +2322,10 @@ async fn hot_restart_session(
 
     state.logger.info(
         "远端部署",
-        format!("保留当前 GPU 显卡，正在通过官方 CLI 热重启并加载 [{}]...", model.name),
+        format!(
+            "保留当前 GPU 显卡，正在通过官方 CLI 热重启并加载 [{}]...",
+            model.name
+        ),
     );
     colab_cli::exec_bash(&cfg.proxy, &session_name, &script, 600)
         .await
@@ -2195,12 +2403,28 @@ async fn hot_restart_session(
         };
     }
 
-    state.logger.info("远端部署", "热重启完成，永久固定连接继续可用");
+    state
+        .logger
+        .info("远端部署", "热重启完成，永久固定连接继续可用");
     state.emit_telemetry(&app).await;
     Ok("热重启完成".to_string())
 }
 
 async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
+    let pending_worker = {
+        let mut sess = state.session.lock().await;
+        match sess.as_mut() {
+            Some(handle) if handle.session_name.is_none() => {
+                handle.cancel_requested.store(true, Ordering::Relaxed);
+                handle.worker_task.take()
+            }
+            _ => None,
+        }
+    };
+    if let Some(worker) = pending_worker {
+        let _ = worker.await;
+    }
+
     let taken = {
         let mut sess = state.session.lock().await;
         sess.take()
@@ -2208,6 +2432,7 @@ async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
     state.gateway.set_upstream(None, None);
 
     if let Some(handle) = taken {
+        handle.cancel_requested.store(true, Ordering::Relaxed);
         if let Some(worker) = handle.worker_task {
             worker.abort();
         }
@@ -2268,11 +2493,69 @@ async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
     state.emit_config(app).await;
 }
 
+/// Splits any embedded `@@METRICS|`, `@@PROGRESS|`, or `@@STAGE|` control marker out of a streamed
+/// stdout line so `tqdm` carriage-return output never leaks raw protocol markers into user logs.
+fn split_stream_protocol_marker(raw: &str) -> (Option<String>, Option<String>) {
+    let cleaned = raw.trim_matches(|c| c == '\r' || c == '\n').trim();
+    if cleaned.is_empty() {
+        return (None, None);
+    }
+    let marker_idx = ["@@METRICS|", "@@PROGRESS|", "@@STAGE|"]
+        .iter()
+        .filter_map(|tag| cleaned.find(tag))
+        .min();
+
+    match marker_idx {
+        Some(idx) => {
+            let prefix = cleaned[..idx]
+                .rsplit('\r')
+                .next()
+                .unwrap_or("")
+                .trim();
+            let marker = cleaned[idx..].trim();
+            let visible = if prefix.is_empty() {
+                None
+            } else {
+                Some(prefix.to_string())
+            };
+            (visible, Some(marker.to_string()))
+        }
+        None => {
+            let visible = cleaned.rsplit('\r').next().unwrap_or(cleaned).trim();
+            if visible.is_empty() {
+                (None, None)
+            } else {
+                (Some(visible.to_string()), None)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_parser_tests {
+    use super::split_stream_protocol_marker;
+
+    #[test]
+    fn splits_embedded_metrics_from_tqdm_line() {
+        let raw = "Fetching 21 files:  29%|██▊ | 6/21 [02:55<06:26]@@METRICS|5732|12975|7|226|7120";
+        let (vis, marker) = split_stream_protocol_marker(raw);
+        assert_eq!(
+            vis.as_deref(),
+            Some("Fetching 21 files:  29%|██▊ | 6/21 [02:55<06:26]")
+        );
+        assert_eq!(marker.as_deref(), Some("@@METRICS|5732|12975|7|226|7120"));
+    }
+
+    #[test]
+    fn handles_standalone_metrics_without_visible_text() {
+        let (vis, marker) = split_stream_protocol_marker("@@METRICS|1200|12975|2|226|1024");
+        assert!(vis.is_none());
+        assert_eq!(marker.as_deref(), Some("@@METRICS|1200|12975|2|226|1024"));
+    }
+}
+
 #[tauri::command]
-async fn stop_session(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+async fn stop_session(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<String, String> {
     teardown_local_session(&app, &state).await;
     Ok("已关机并停止扣点".to_string())
 }
@@ -2317,8 +2600,9 @@ async fn sync_workbuddy(state: State<'_, Arc<AppState>>) -> Result<String, Strin
     } else {
         Some(cfg.workbuddy_config_path.as_str())
     };
-    let path = integrations::sync_workbuddy_config(custom, &conn.base_url, &conn.api_key, &conn.model_id)
-        .map_err(|e| e.to_string())?;
+    let path =
+        integrations::sync_workbuddy_config(custom, &conn.base_url, &conn.api_key, &conn.model_id)
+            .map_err(|e| e.to_string())?;
     let msg = format!("已同步 WorkBuddy 配置：{}", path.display());
     state.logger.info("联动", &msg);
     Ok(msg)
@@ -2326,6 +2610,7 @@ async fn sync_workbuddy(state: State<'_, Arc<AppState>>) -> Result<String, Strin
 
 #[tauri::command]
 async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    proxy_gateway::validate_external_url(&url)?;
     app.opener()
         .open_url(&url, None::<&str>)
         .map_err(|e| format!("无法打开链接: {e}"))
@@ -2417,10 +2702,8 @@ pub fn run() {
                         );
                     }
                     Err(e) => {
-                        gw_logger.error(
-                            "网关",
-                            format!("本地固定端口 {gateway_port} 监听失败: {e}"),
-                        );
+                        gw_logger
+                            .error("网关", format!("本地固定端口 {gateway_port} 监听失败: {e}"));
                     }
                 }
             });
@@ -2453,7 +2736,12 @@ pub fn run() {
                         }
                     }
                     "quit" => {
-                        app.exit(0);
+                        let app_handle = app.clone();
+                        let state = app.state::<Arc<AppState>>().inner().clone();
+                        tauri::async_runtime::spawn(async move {
+                            teardown_local_session(&app_handle, &state).await;
+                            app_handle.exit(0);
+                        });
                     }
                     _ => {}
                 })
@@ -2508,9 +2796,8 @@ pub fn run() {
             submit_colab_cli_auth_code,
             cancel_colab_cli_auth,
             add_google_account_oauth,
-            import_account_refresh_token,
+            update_cli_account_label,
             refresh_all_accounts,
-            switch_active_account,
             stop_account_machines,
             delete_account,
             start_session,
