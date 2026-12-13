@@ -1,0 +1,594 @@
+use crate::core::colab_api::default_burn_rate_for_gpu;
+use crate::core::models::{AccountAssignment, ProxyConfig};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use chrono::Utc;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Error)]
+pub enum ColabCliError {
+    #[error("未检测到 Google 官方 colab CLI，请在终端执行 `pip install -U google-colab-cli` 安装后再试")]
+    NotInstalled,
+    #[error("执行 colab CLI 失败: {0}")]
+    Command(String),
+    #[error("colab CLI 命令超时（{0} 秒）")]
+    Timeout(u64),
+    #[error("SSH 端口转发隧道建立失败: {0}")]
+    Tunnel(String),
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct ColabCliLauncher {
+    pub program: String,
+    pub prefix_args: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliUsageInfo {
+    pub balance_ccu: f64,
+    pub usage_rate_per_hour: f64,
+    pub active_assignments: u32,
+}
+
+pub struct CliPortForwardHandle {
+    child: Child,
+    pub local_llm_port: u16,
+    pub local_comfy_port: u16,
+}
+
+impl CliPortForwardHandle {
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub async fn close(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for CliPortForwardHandle {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn apply_proxy_env(cmd: &mut Command, proxy: &ProxyConfig) {
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("NO_COLOR", "1");
+    cmd.env("TERM", "dumb");
+
+    match proxy.mode.as_str() {
+        "manual" if !proxy.url.trim().is_empty() => {
+            let url = proxy.url.trim();
+            cmd.env("HTTP_PROXY", url);
+            cmd.env("HTTPS_PROXY", url);
+            cmd.env("ALL_PROXY", url);
+            cmd.env("http_proxy", url);
+            cmd.env("https_proxy", url);
+            cmd.env("all_proxy", url);
+            cmd.env("NO_PROXY", "127.0.0.1,localhost");
+            cmd.env("no_proxy", "127.0.0.1,localhost");
+        }
+        "direct" => {
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                cmd.env_remove(k);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_cli_command(launcher: &ColabCliLauncher, proxy: &ProxyConfig, args: &[&str]) -> Command {
+    let mut cmd = Command::new(&launcher.program);
+    cmd.args(&launcher.prefix_args);
+    cmd.args(args);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    apply_proxy_env(&mut cmd, proxy);
+    apply_no_window(&mut cmd);
+    cmd
+}
+
+/// Resolves the official `google-colab-cli` launcher (`colab` on PATH, or `python -m colab_cli.cli`).
+pub async fn resolve_cli(proxy: &ProxyConfig) -> Result<ColabCliLauncher, ColabCliError> {
+    let candidates: Vec<(&str, Vec<&str>)> = vec![
+        ("colab", vec![]),
+        ("python", vec!["-m", "colab_cli.cli"]),
+        ("python3", vec!["-m", "colab_cli.cli"]),
+        ("py", vec!["-3", "-m", "colab_cli.cli"]),
+    ];
+
+    for (prog, prefix) in candidates {
+        let launcher = ColabCliLauncher {
+            program: prog.to_string(),
+            prefix_args: prefix.iter().map(|s| (*s).to_string()).collect(),
+        };
+        let mut cmd = build_cli_command(&launcher, proxy, &["version"]);
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if text.to_lowercase().contains("version") {
+                    return Ok(launcher);
+                }
+            }
+        }
+    }
+
+    Err(ColabCliError::NotInstalled)
+}
+
+async fn run_cli(
+    launcher: &ColabCliLauncher,
+    proxy: &ProxyConfig,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<(i32, String, String), ColabCliError> {
+    let mut cmd = build_cli_command(launcher, proxy, args);
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| ColabCliError::Timeout(timeout_secs))??;
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    Ok((code, stdout, stderr))
+}
+
+pub async fn check_version(proxy: &ProxyConfig) -> Result<String, ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["version"], 15).await?;
+    if code != 0 {
+        return Err(ColabCliError::Command(format_cli_err(&stdout, &stderr)));
+    }
+    Ok(stdout.trim().to_string())
+}
+
+pub async fn fetch_usage(proxy: &ProxyConfig) -> Result<CliUsageInfo, ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    // Allow up to 180s on first run so the user can finish Google's browser OAuth flow
+    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["usage"], 180).await?;
+    if code != 0 {
+        return Err(ColabCliError::Command(format_cli_err(&stdout, &stderr)));
+    }
+    parse_usage_output(&stdout)
+}
+
+pub async fn list_sessions(proxy: &ProxyConfig) -> Result<Vec<AccountAssignment>, ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["sessions"], 60).await?;
+    if code != 0 {
+        return Err(ColabCliError::Command(format_cli_err(&stdout, &stderr)));
+    }
+    Ok(parse_sessions_output(&stdout))
+}
+
+pub async fn logout(proxy: &ProxyConfig) -> Result<(), ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["logout"], 30).await?;
+    if code != 0 {
+        return Err(ColabCliError::Command(format_cli_err(&stdout, &stderr)));
+    }
+    Ok(())
+}
+
+pub async fn create_session(
+    proxy: &ProxyConfig,
+    session_name: &str,
+    gpu: Option<&str>,
+    high_mem: bool,
+) -> Result<String, ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let mut args = vec!["new", "-s", session_name];
+    if let Some(g) = gpu {
+        args.push("--gpu");
+        args.push(g);
+    }
+    if high_mem {
+        args.push("--high-mem");
+    }
+    let (code, stdout, stderr) = run_cli(&launcher, proxy, &args, 180).await?;
+    if code != 0 {
+        return Err(ColabCliError::Command(format_cli_err(&stdout, &stderr)));
+    }
+    Ok(stdout.trim().to_string())
+}
+
+pub async fn stop_session(proxy: &ProxyConfig, session_name: &str) -> Result<(), ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["stop", "-s", session_name], 45).await?;
+    if code != 0 {
+        let combined = format_cli_err(&stdout, &stderr);
+        if combined.to_lowercase().contains("not found")
+            || combined.to_lowercase().contains("no active")
+        {
+            return Ok(());
+        }
+        return Err(ColabCliError::Command(combined));
+    }
+    Ok(())
+}
+
+pub async fn stop_all_sessions(proxy: &ProxyConfig) -> Result<String, ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let (code, stdout, stderr) = run_cli(&launcher, proxy, &["stop", "--all"], 60).await?;
+    if code != 0 {
+        return Err(ColabCliError::Command(format_cli_err(&stdout, &stderr)));
+    }
+    Ok(stdout.trim().to_string())
+}
+
+/// Executes an arbitrary bash script on a Colab runtime via `colab exec -s <session>`
+/// (Jupyter kernel channel — zero contention with the OpenSSH port-forwarding tunnel).
+pub async fn exec_bash(
+    proxy: &ProxyConfig,
+    session_name: &str,
+    bash_script: &str,
+    timeout_secs: u64,
+) -> Result<(String, String), ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let b64 = STANDARD.encode(bash_script.as_bytes());
+    let py_wrapper = format!(
+        "import base64, subprocess, sys\n\
+         _s = base64.b64decode('{b64}').decode('utf-8')\n\
+         _p = subprocess.run(['bash', '-s'], input=_s, text=True, capture_output=True)\n\
+         if _p.stdout: sys.stdout.write(_p.stdout)\n\
+         if _p.stderr: sys.stderr.write(_p.stderr)\n\
+         sys.stdout.flush(); sys.stderr.flush()\n\
+         if _p.returncode != 0:\n\
+         \tprint(f'__COLAB_DECK_EXIT__:{{_p.returncode}}', file=sys.stderr)\n\
+         \tsys.exit(_p.returncode)\n"
+    );
+
+    let cli_timeout = timeout_secs.to_string();
+    let mut cmd = Command::new(&launcher.program);
+    cmd.args(&launcher.prefix_args);
+    cmd.args(["exec", "-s", session_name, "--timeout", &cli_timeout]);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    apply_proxy_env(&mut cmd, proxy);
+    apply_no_window(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(py_wrapper.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let wait_budget = timeout_secs.saturating_add(30).max(45);
+    let output = tokio::time::timeout(Duration::from_secs(wait_budget), child.wait_with_output())
+        .await
+        .map_err(|_| ColabCliError::Timeout(wait_budget))??;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let combined = format!("{stdout}\n{stderr}");
+
+    if !output.status.success() || combined.contains("__COLAB_DECK_EXIT__:") {
+        return Err(ColabCliError::Command(format_cli_err(&stdout, &stderr)));
+    }
+    Ok((stdout, stderr))
+}
+
+/// Ensures a dedicated passwordless Ed25519 keypair exists inside `config_dir` for `colab ssh --proxy-mode`.
+pub async fn ensure_ssh_keypair(config_dir: &Path) -> Result<(PathBuf, PathBuf), ColabCliError> {
+    let priv_path = config_dir.join("colab_deck_ed25519");
+    let pub_path = config_dir.join("colab_deck_ed25519.pub");
+    if priv_path.exists() && pub_path.exists() {
+        return Ok((priv_path, pub_path));
+    }
+
+    let mut cmd = Command::new("ssh-keygen");
+    cmd.args([
+        "-t",
+        "ed25519",
+        "-N",
+        "",
+        "-C",
+        "colab-gpu-deck",
+        "-f",
+        priv_path.to_string_lossy().as_ref(),
+    ]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let out = cmd.output().await.map_err(|e| {
+        ColabCliError::Tunnel(format!("无法调用 ssh-keygen 生成 SSH 密钥（请确认已启用 Windows OpenSSH）: {e}"))
+    })?;
+    if !out.status.success() {
+        return Err(ColabCliError::Tunnel(format!(
+            "ssh-keygen 生成密钥失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok((priv_path, pub_path))
+}
+
+fn format_path_for_proxy_cmd(p: &Path) -> String {
+    let s = p.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        s.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+fn quote_arg_for_proxy_cmd(arg: &str) -> String {
+    if arg.contains(' ') {
+        format!("\"{arg}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
+fn build_proxy_command_string(
+    launcher: &ColabCliLauncher,
+    session_name: &str,
+    priv_key_path: &Path,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let prog = Path::new(&launcher.program);
+    parts.push(quote_arg_for_proxy_cmd(&format_path_for_proxy_cmd(prog)));
+    for a in &launcher.prefix_args {
+        parts.push(quote_arg_for_proxy_cmd(a));
+    }
+    parts.push("ssh".to_string());
+    parts.push("--proxy-mode".to_string());
+    parts.push("-s".to_string());
+    parts.push(quote_arg_for_proxy_cmd(session_name));
+    parts.push("-i".to_string());
+    parts.push(quote_arg_for_proxy_cmd(&format_path_for_proxy_cmd(
+        priv_key_path,
+    )));
+    parts.push("--force".to_string());
+    parts.join(" ")
+}
+
+/// Starts a single native OpenSSH `-N -L` tunnel using `colab ssh --proxy-mode` as ProxyCommand,
+/// forwarding both LLM (`local_llm_port -> 8080`) and ComfyUI (`local_comfy_port -> 8188`).
+pub async fn start_port_forward_tunnel(
+    proxy: &ProxyConfig,
+    config_dir: &Path,
+    session_name: &str,
+    local_llm_port: u16,
+    local_comfy_port: u16,
+    probe_port: u16,
+) -> Result<CliPortForwardHandle, ColabCliError> {
+    let launcher = resolve_cli(proxy).await?;
+    let (priv_path, _) = ensure_ssh_keypair(config_dir).await?;
+    let proxy_cmd = build_proxy_command_string(&launcher, session_name, &priv_path);
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-N",
+        "-T",
+        "-i",
+        priv_path.to_string_lossy().as_ref(),
+        "-L",
+        &format!("127.0.0.1:{local_llm_port}:127.0.0.1:8080"),
+        "-L",
+        &format!("127.0.0.1:{local_comfy_port}:127.0.0.1:8188"),
+        "-o",
+        &format!("ProxyCommand={proxy_cmd}"),
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        &format!("UserKnownHostsFile={null_dev}"),
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "LogLevel=ERROR",
+        "colab-runtime",
+    ]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    apply_proxy_env(&mut cmd, proxy);
+    apply_no_window(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        ColabCliError::Tunnel(format!("无法启动本地 ssh 进程（请确认已安装 OpenSSH）: {e}"))
+    })?;
+
+    // Wait up to 25 seconds for local forwarded port to start listening
+    for _ in 0..50 {
+        if let Ok(Some(status)) = child.try_wait() {
+            let mut err_text = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = se.read_to_string(&mut err_text).await;
+            }
+            return Err(ColabCliError::Tunnel(format!(
+                "SSH 端口转发提前退出 ({status}): {}",
+                err_text.trim()
+            )));
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", probe_port))
+            .await
+            .is_ok()
+        {
+            return Ok(CliPortForwardHandle {
+                child,
+                local_llm_port,
+                local_comfy_port,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let _ = child.kill().await;
+    Err(ColabCliError::Tunnel(
+        "等待官方 colab ssh 端口转发建立超时（25 秒）".to_string(),
+    ))
+}
+
+fn format_cli_err(stdout: &str, stderr: &str) -> String {
+    let err = stderr.trim();
+    let out = stdout.trim();
+    if !err.is_empty() && !out.is_empty() {
+        format!("{err} | {out}")
+    } else if !err.is_empty() {
+        err.to_string()
+    } else if !out.is_empty() {
+        out.to_string()
+    } else {
+        "未知 CLI 错误（无输出）".to_string()
+    }
+}
+
+pub fn parse_usage_output(raw: &str) -> Result<CliUsageInfo, ColabCliError> {
+    let mut balance: Option<f64> = None;
+    let mut rate: f64 = 0.0;
+    let mut active: u32 = 0;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("current balance:") {
+            let rest = trimmed.split_once(':').map(|(_, r)| r).unwrap_or("").trim();
+            if let Some(num_str) = rest.split_whitespace().next() {
+                balance = num_str.parse::<f64>().ok();
+            }
+        } else if lower.starts_with("usage rate:") {
+            let rest = trimmed.split_once(':').map(|(_, r)| r).unwrap_or("").trim();
+            let num_str = rest.split('/').next().unwrap_or("").trim();
+            if let Ok(v) = num_str.parse::<f64>() {
+                rate = v;
+            }
+        } else if lower.starts_with("active assignments:") {
+            let rest = trimmed.split_once(':').map(|(_, r)| r).unwrap_or("").trim();
+            if let Ok(v) = rest.parse::<u32>() {
+                active = v;
+            }
+        }
+    }
+
+    let balance_ccu = balance.ok_or_else(|| {
+        ColabCliError::Command(format!("无法解析 `colab usage` 输出: {}", raw.trim()))
+    })?;
+    Ok(CliUsageInfo {
+        balance_ccu,
+        usage_rate_per_hour: rate,
+        active_assignments: active,
+    })
+}
+
+pub fn parse_sessions_output(raw: &str) -> Vec<AccountAssignment> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((name_part, rest)) = trimmed.split_once(']') else {
+            continue;
+        };
+        let sess_name = name_part.trim_start_matches('[').trim();
+        let segments: Vec<&str> = rest.split('|').map(str::trim).collect();
+        let endpoint = segments.first().copied().unwrap_or("").trim();
+        if endpoint.is_empty() && sess_name.is_empty() {
+            continue;
+        }
+        let mut accelerator = "CPU".to_string();
+        for seg in &segments[1..] {
+            if let Some(hw) = seg.strip_prefix("Hardware:") {
+                accelerator = hw.trim().to_string();
+            }
+        }
+        let burn_rate = default_burn_rate_for_gpu(&accelerator);
+        let id = if sess_name.is_empty() || sess_name == "?" {
+            endpoint.to_string()
+        } else {
+            sess_name.to_string()
+        };
+        out.push(AccountAssignment {
+            endpoint: id,
+            accelerator,
+            burn_rate_per_hour: burn_rate,
+            started_at: Some(Utc::now()),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_official_colab_usage_output() {
+        let sample = "Current balance: 142.50 compute units\nUsage rate: 1.54/hr\nActive assignments: 1\n";
+        let info = parse_usage_output(sample).expect("parse usage");
+        assert!((info.balance_ccu - 142.5).abs() < 0.01);
+        assert!((info.usage_rate_per_hour - 1.54).abs() < 0.01);
+        assert_eq!(info.active_assignments, 1);
+    }
+
+    #[test]
+    fn parses_official_colab_sessions_output() {
+        let sample = "[deck-gpu-1] m-s-abc123 | Hardware: L4 | Shape: Standard | Variant: GPU | Status: Idle\n\
+                      [?] m-s-orphan | Hardware: A100 | Shape: High-RAM | Variant: GPU\n";
+        let list = parse_sessions_output(sample);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].endpoint, "deck-gpu-1");
+        assert_eq!(list[0].accelerator, "L4");
+        assert_eq!(list[1].endpoint, "m-s-orphan");
+        assert_eq!(list[1].accelerator, "A100");
+    }
+
+    #[test]
+    fn builds_proxy_command_for_module_launcher() {
+        let launcher = ColabCliLauncher {
+            program: "python".to_string(),
+            prefix_args: vec!["-m".to_string(), "colab_cli.cli".to_string()],
+        };
+        let cmd = build_proxy_command_string(&launcher, "deck-1", Path::new("C:/keys/id_ed25519"));
+        assert!(cmd.contains("-m colab_cli.cli ssh --proxy-mode -s deck-1"));
+        assert!(cmd.contains("--force"));
+    }
+}

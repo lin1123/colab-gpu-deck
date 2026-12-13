@@ -9,12 +9,12 @@ export function renderAccountsView(root, ctx) {
     <div class="card">
       <div class="row-between">
         <div>
-          <div class="card-title">Google 多账号保险箱 (${cfg.accounts.length} 个)</div>
-          <div class="card-sub">全部账号合计剩余：${totalBalance.toFixed(1)} 点 · 仅用于合规管理自有付费账号余额与防忘关机，请勿通过多号轮换绕过 Colab 限额</div>
+          <div class="card-title">Google Colab 官方 CLI 账号 (${cfg.accounts.length} 个)</div>
+          <div class="card-sub">全部账号合计剩余：${totalBalance.toFixed(1)} 点 · 由 Google 官方 <code>google-colab-cli</code> 驱动登录、查余额、申卡与 SSH 隧道</div>
         </div>
         <div class="row">
-          <button class="btn btn-icon" id="a-refresh-all" title="刷新全部账号余额与在线状态">↻</button>
-          <button class="btn btn-primary" id="a-add-btn">👤+ 添加账号</button>
+          <button class="btn btn-icon" id="a-refresh-all" title="通过官方 Colab CLI 刷新余额与在线实例">↻</button>
+          <button class="btn btn-primary" id="a-add-btn">👤+ 官方 CLI 登录 / 同步</button>
         </div>
       </div>
     </div>
@@ -22,7 +22,7 @@ export function renderAccountsView(root, ctx) {
     ${
       cfg.accounts.length === 0
         ? `<div class="card">
-             <div class="card-sub">保险箱中还没有账号。点击右上角「添加账号」完成 Google OAuth 登录或导入 Refresh Token，凭据将加密保存在 Windows 凭据管理器中。</div>
+             <div class="card-sub">尚未连接 Google 官方 Colab CLI。点击右上角「官方 CLI 登录 / 同步」将拉起 Google 官方浏览器授权并读取算力点余额（无需个人 GCP 私有 API）。</div>
            </div>`
         : cfg.accounts
             .map(
@@ -37,10 +37,10 @@ export function renderAccountsView(root, ctx) {
                   <div class="row">
                     ${
                       !a.isActive
-                        ? `<button class="btn btn-sm btn-primary" data-switch="${esc(a.id)}">切换使用</button>
-                           <button class="btn btn-icon" data-del="${esc(a.id)}" title="移除账号">🗑</button>`
+                        ? `<button class="btn btn-sm btn-primary" data-switch="${esc(a.id)}">切换使用</button>`
                         : ""
                     }
+                    <button class="btn btn-icon" data-del="${esc(a.id)}" title="退出官方 CLI 登录并移除">🗑</button>
                   </div>
                 </div>
 
@@ -79,24 +79,22 @@ export function renderAccountsView(root, ctx) {
   root.querySelector("#a-add-btn").onclick = () => {
     openModal(
       `
-      <div class="card-title">添加 Google 账号到保险箱</div>
-      <div class="card-sub mt-6">方式一：使用 Google 桌面应用 OAuth2 拉起系统浏览器登录（推荐）；方式二：直接导入已有 Refresh Token。</div>
+      <div class="card-title">连接 Google 官方 Colab CLI 账号</div>
+      <div class="card-sub mt-6">使用 Google 官方开源的 <code>google-colab-cli</code> 完成浏览器登录、算力余额查询、GPU/CPU 申卡与 SSH 端口转发（不再受个人项目 Colab Private API 403 限制）。</div>
 
       <div class="card mt-10" style="background:#121419">
-        <div style="font-weight:600">方式一：浏览器 OAuth2 PKCE 登录</div>
-        <div class="col mt-6">
-          <input id="oa-cid" class="input" value="${esc(cfg.oauth.clientId)}" placeholder="Google OAuth Client ID (桌面应用类型)" />
-          <input id="oa-csec" type="password" class="input" value="${esc(cfg.oauth.clientSecret)}" placeholder="Client Secret（可选）" />
-          <button class="btn btn-primary" id="oa-login">🌐 拉起浏览器授权登录</button>
+        <div style="font-weight:600">一键授权登录 / 同步余额（推荐）</div>
+        <div class="card-sub mt-6">若尚未登录，将自动拉起默认浏览器进入 Google 官方授权页；授权后凭据由官方 CLI 加密存入 Windows 凭据管理器。</div>
+        <div class="col mt-8">
+          <button class="btn btn-primary" id="oa-login">🌐 拉起官方 Colab CLI 登录并同步余额</button>
         </div>
       </div>
 
       <div class="card mt-8" style="background:#121419">
-        <div style="font-weight:600">方式二：导入 Refresh Token</div>
+        <div style="font-weight:600">可选：自定义当前账号显示名称 / 邮箱备注</div>
         <div class="col mt-6">
-          <input id="imp-email" class="input" placeholder="Gmail 邮箱地址" />
-          <input id="imp-rt" type="password" class="input" placeholder="1//0gxxxxxxxxx..." />
-          <button class="btn" id="imp-save">导入并写入凭据管理器</button>
+          <input id="imp-email" class="input" value="${esc(cfg.accounts.find((a) => a.isActive)?.email || "")}" placeholder="如 yourname@gmail.com" />
+          <button class="btn" id="imp-save">更新备注并同步余额</button>
         </div>
       </div>
 
@@ -107,15 +105,13 @@ export function renderAccountsView(root, ctx) {
       (card) => {
         card.querySelector("#oa-cancel").onclick = closeModal;
         card.querySelector("#oa-login").onclick = async () => {
-          const clientId = card.querySelector("#oa-cid").value.trim();
-          const clientSecret = card.querySelector("#oa-csec").value.trim();
-          showToast("请在打开的浏览器中完成 Google 授权...");
+          showToast("正在通过官方 Colab CLI 验证登录（首次将拉起浏览器授权）...");
           try {
             const acc = await invoke("add_google_account_oauth", {
-              clientId: clientId || null,
-              clientSecret: clientSecret || null,
+              clientId: null,
+              clientSecret: null,
             });
-            showToast(`已添加账号：${acc.email}`);
+            showToast(`官方 CLI 登录成功：余额 ${acc.balanceCcu.toFixed(1)} 点`);
             closeModal();
           } catch (e) {
             showToast(String(e), "err");
@@ -124,13 +120,12 @@ export function renderAccountsView(root, ctx) {
 
         card.querySelector("#imp-save").onclick = async () => {
           const email = card.querySelector("#imp-email").value.trim();
-          const refreshToken = card.querySelector("#imp-rt").value.trim();
           try {
             const acc = await invoke("import_account_refresh_token", {
               email,
-              refreshToken,
+              refreshToken: "",
             });
-            showToast(`已导入账号：${acc.email}`);
+            showToast(`已同步账号：${acc.email}（余额 ${acc.balanceCcu.toFixed(1)} 点）`);
             closeModal();
           } catch (e) {
             showToast(String(e), "err");

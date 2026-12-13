@@ -1,7 +1,10 @@
 use crate::core::models::LogEntry;
 use chrono::Local;
 use std::collections::VecDeque;
-use std::sync::RwLock;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Mutex, RwLock};
 use tokio::sync::broadcast;
 
 const MAX_LOG_ENTRIES: usize = 500;
@@ -9,6 +12,8 @@ const MAX_LOG_ENTRIES: usize = 500;
 pub struct AppLogger {
     entries: RwLock<VecDeque<LogEntry>>,
     tx: broadcast::Sender<LogEntry>,
+    file_path: Option<PathBuf>,
+    file_lock: Mutex<()>,
 }
 
 impl AppLogger {
@@ -17,6 +22,21 @@ impl AppLogger {
         Self {
             entries: RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
             tx,
+            file_path: None,
+            file_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn with_log_file(path: PathBuf) -> Self {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            entries: RwLock::new(VecDeque::with_capacity(MAX_LOG_ENTRIES)),
+            tx,
+            file_path: Some(path),
+            file_lock: Mutex::new(()),
         }
     }
 
@@ -32,6 +52,17 @@ impl AppLogger {
                 guard.pop_front();
             }
             guard.push_back(entry.clone());
+        }
+        if let Some(ref path) = self.file_path {
+            if let Ok(_lock) = self.file_lock.lock() {
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = writeln!(
+                        f,
+                        "{} [{}] [{}] {}",
+                        entry.timestamp, entry.level, entry.module, entry.message
+                    );
+                }
+            }
         }
         let _ = self.tx.send(entry);
     }

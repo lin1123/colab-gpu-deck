@@ -1,4 +1,5 @@
 pub mod colab_api;
+pub mod colab_cli;
 pub mod gcs_store;
 pub mod gdrive_store;
 pub mod hf_hub;

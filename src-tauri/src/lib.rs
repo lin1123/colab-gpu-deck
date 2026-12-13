@@ -2,8 +2,9 @@ pub mod core;
 
 use crate::core::colab_api::{
     self, build_http_client, candidate_accelerators, default_burn_rate_for_gpu, is_gpu_accepted,
-    next_poll_delay_secs, AssignedRuntime, ColabError,
+    next_poll_delay_secs,
 };
+use crate::core::colab_cli::{self, CliPortForwardHandle};
 use crate::core::gcs_store::{self, GcsBucketStats};
 use crate::core::gdrive_store::{self, GdriveDiscoveredModel, GdriveStats};
 use crate::core::hf_hub::{self, HfInspectReport, HfSearchResult};
@@ -20,14 +21,13 @@ use crate::core::remote_scripts::{
     GdriveRuntimeAuth, RemoteBootstrapParams, CPU_TELEMETRY_AND_STATUS_CMD, FLUSH_SYNC_CMD,
     MANUAL_SYNC_NOW_CMD, TELEMETRY_PROBE_CMD,
 };
-use crate::core::ssh_tunnel::{
-    load_or_generate_ed25519, parse_output_sync_line, parse_telemetry_output, ActiveSshSession,
-};
+use crate::core::ssh_tunnel::{parse_output_sync_line, parse_telemetry_output};
 use crate::core::vault::Vault;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -35,12 +35,13 @@ use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 
+const LOCAL_LLM_FORWARD_PORT: u16 = 18401;
+const LOCAL_COMFY_FORWARD_PORT: u16 = 18488;
+const COLAB_CLI_ACCOUNT_ID: &str = "colab-cli-official";
+
 pub struct ActiveSessionHandle {
-    pub account_id: String,
-    pub access_token: String,
-    pub token_refreshed_at: Instant,
-    pub runtime: Option<AssignedRuntime>,
-    pub ssh: Option<Arc<Mutex<ActiveSshSession>>>,
+    pub session_name: Option<String>,
+    pub tunnel: Option<Arc<Mutex<CliPortForwardHandle>>>,
     pub worker_task: Option<JoinHandle<()>>,
     pub started_at: Instant,
     pub burn_rate_per_hour: f64,
@@ -103,27 +104,12 @@ impl AppState {
     }
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-async fn refresh_account_token(
-    state: &Arc<AppState>,
-    client: &reqwest::Client,
-    account_id: &str,
-) -> Result<String, String> {
-    let oauth = state.config.read().await.oauth.clone();
-    let rt = state
-        .vault
-        .get_account_refresh_token(account_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "未找到该账号的 Refresh Token".to_string())?;
-    colab_api::refresh_access_token(client, &oauth.client_id, &oauth.client_secret, &rt)
-        .await
-        .map_err(|e| e.to_string())
+fn vault_config_dir(vault: &Vault) -> PathBuf {
+    vault
+        .config_path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn format_ctx_label(ctx: u32) -> String {
@@ -605,22 +591,18 @@ async fn sync_comfy_outputs_now(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
-    let ssh_arc = {
+    let session_name = {
         let sess = state.session.lock().await;
         sess.as_ref()
-            .and_then(|s| s.ssh.clone())
+            .and_then(|s| s.session_name.clone())
             .ok_or_else(|| "当前没有在线的显卡会话，无法同步作品".to_string())?
     };
+    let proxy = state.config.read().await.proxy.clone();
 
-    let res = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let guard = ssh_arc.lock().await;
-        guard.exec_command(MANUAL_SYNC_NOW_CMD).await
-    })
-    .await
-    .map_err(|_| "同步超时（30 秒），大视频文件仍在后台继续上传".to_string())?
-    .map_err(|e| format!("执行云盘同步失败: {e}"))?;
+    let (out, _) = colab_cli::exec_bash(&proxy, &session_name, MANUAL_SYNC_NOW_CMD, 35)
+        .await
+        .map_err(|e| format!("执行云盘同步失败: {e}"))?;
 
-    let (out, _) = res;
     if out.contains("NO_SYNC_SCRIPT") {
         return Err("当前会话未启用 Google Drive 作品自动同步，请先在「配置」页绑定网盘并勾选同步".to_string());
     }
@@ -872,45 +854,35 @@ async fn add_google_account_oauth(
     client_id: Option<String>,
     client_secret: Option<String>,
 ) -> Result<AccountRecord, String> {
-    let (cid, csec, proxy) = {
+    let proxy = {
         let mut cfg = state.config.write().await;
         if let Some(id) = client_id.filter(|s| !s.trim().is_empty()) {
             cfg.oauth.client_id = id.trim().to_string();
         }
-        if let Some(sec) = client_secret {
-            if !sec.trim().is_empty() {
-                cfg.oauth.client_secret = sec.trim().to_string();
-            }
+        if let Some(sec) = client_secret.filter(|s| !s.trim().is_empty()) {
+            cfg.oauth.client_secret = sec.trim().to_string();
         }
         let _ = state.vault.save_config(&cfg);
-        (
-            cfg.oauth.client_id.clone(),
-            cfg.oauth.client_secret.clone(),
-            cfg.proxy.clone(),
-        )
+        cfg.proxy.clone()
     };
 
-    let client = state.http_client(&proxy).await?;
-    let app_clone = app.clone();
-    state
-        .logger
-        .info("账号", "正在拉起系统浏览器进行 Google OAuth2 授权...");
-
-    let bundle = colab_api::run_oauth_pkce_flow(&client, &cid, &csec, |url| {
-        app_clone
-            .opener()
-            .open_url(url, None::<&str>)
-            .map_err(|e| format!("无法打开浏览器: {e}"))
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let refresh_token = bundle.refresh_token.ok_or_else(|| {
-        "Google 未返回 refresh_token，请在授权页重新勾选同意权限或移除旧授权后重试".to_string()
-    })?;
-
-    upsert_account_and_sync(&app, &state, bundle.email, refresh_token, Some(bundle.access_token))
+    let ver = colab_cli::check_version(&proxy)
         .await
+        .map_err(|e| e.to_string())?;
+    state.logger.info(
+        "账号",
+        format!("检测到 Google 官方 Colab CLI（{ver}），正在验证/拉起官方浏览器授权并同步余额..."),
+    );
+
+    let acc = sync_cli_account(&app, &state, true).await?;
+    state.logger.info(
+        "账号",
+        format!(
+            "Google 官方 Colab CLI 登录成功：剩余 {:.1} 点，当前 {} 台在线",
+            acc.balance_ccu, acc.active_machines
+        ),
+    );
+    Ok(acc)
 }
 
 #[tauri::command]
@@ -920,119 +892,95 @@ async fn import_account_refresh_token(
     email: String,
     refresh_token: String,
 ) -> Result<AccountRecord, String> {
-    let email_clean = email.trim().to_string();
-    if email_clean.is_empty() || refresh_token.trim().is_empty() {
-        return Err("邮箱与 Refresh Token 均不能为空".to_string());
-    }
-    upsert_account_and_sync(&app, &state, email_clean, refresh_token.trim().to_string(), None).await
-}
-
-async fn upsert_account_and_sync(
-    app: &AppHandle,
-    state: &Arc<AppState>,
-    email: String,
-    refresh_token: String,
-    access_token_opt: Option<String>,
-) -> Result<AccountRecord, String> {
-    let account_id = {
+    let _ = refresh_token;
+    let label = email.trim().to_string();
+    if !label.is_empty() {
         let mut cfg = state.config.write().await;
-        if let Some(existing) = cfg.accounts.iter().find(|a| a.email == email) {
-            existing.id.clone()
-        } else {
-            let id = uuid::Uuid::new_v4().to_string();
-            let is_first = cfg.accounts.is_empty();
-            cfg.accounts.push(AccountRecord {
-                id: id.clone(),
-                email: email.clone(),
-                is_active: is_first,
-                balance_ccu: 0.0,
-                burn_rate_per_hour: 0.0,
-                active_machines: 0,
-                assignments: Vec::new(),
-                last_synced_at: None,
-            });
-            state
-                .vault
-                .save_config(&cfg)
-                .map_err(|e| format!("保存账号失败: {e}"))?;
-            id
+        if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.is_active) {
+            acc.email = label;
         }
-    };
-
-    state
-        .vault
-        .set_account_refresh_token(&account_id, &refresh_token)
-        .map_err(|e| format!("写入 Windows 凭据管理器失败: {e}"))?;
-
-    state
-        .logger
-        .info("账号", format!("账号 {email} 已存入保险箱，正在同步余额与实例..."));
-
-    // Attempt immediate sync; if OAuth client_id is not set yet during manual import, still succeed gracefully
-    let _ = sync_single_account(state, &account_id, access_token_opt, true).await;
-    state.emit_config(app).await;
-
-    let cfg = state.config.read().await;
-    cfg.accounts
-        .iter()
-        .find(|a| a.id == account_id)
-        .cloned()
-        .ok_or_else(|| "账号写入后未找到".to_string())
-}
-
-async fn sync_single_account(
-    state: &Arc<AppState>,
-    account_id: &str,
-    prefetched_access_token: Option<String>,
-    persist_config: bool,
-) -> Result<(), String> {
-    let (oauth, proxy) = {
-        let cfg = state.config.read().await;
-        (cfg.oauth.clone(), cfg.proxy.clone())
-    };
-    let client = state.http_client(&proxy).await?;
-    let access_token = if let Some(tok) = prefetched_access_token {
-        tok
-    } else {
-        let rt = state
-            .vault
-            .get_account_refresh_token(account_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "未找到该账号的 Refresh Token".to_string())?;
-        colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
-            .await
-            .map_err(|e| e.to_string())?
-    };
-
-    let info = colab_api::fetch_user_info(&client, &access_token)
-        .await
-        .map_err(|e| e.to_string())?;
-    let assignments = colab_api::list_assignments(&client, &access_token)
-        .await
-        .unwrap_or_default();
-
-    let total_burn: f64 = assignments.iter().map(|a| a.burn_rate_per_hour).sum();
-    let active_count = assignments.len() as u32;
-
-    let mut cfg = state.config.write().await;
-    if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
-        acc.balance_ccu = (info.balance_ccu * 10.0).round() / 10.0;
-        acc.burn_rate_per_hour = (total_burn * 100.0).round() / 100.0;
-        acc.active_machines = active_count;
-        acc.assignments = assignments;
-        acc.last_synced_at = Some(Utc::now());
-        if acc.is_active {
-            let mut tel = state.telemetry.write().await;
-            tel.account_balance_ccu = acc.balance_ccu;
-            if tel.burn_rate_per_hour > 0.01 {
-                tel.remaining_hours = (acc.balance_ccu / tel.burn_rate_per_hour).floor();
-            }
-        }
-    }
-    if persist_config {
         let _ = state.vault.save_config(&cfg);
     }
-    Ok(())
+    sync_cli_account(&app, &state, true).await
+}
+
+async fn sync_cli_account(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    persist_config: bool,
+) -> Result<AccountRecord, String> {
+    let proxy = state.config.read().await.proxy.clone();
+    let usage = colab_cli::fetch_usage(&proxy)
+        .await
+        .map_err(|e| e.to_string())?;
+    let assignments = colab_cli::list_sessions(&proxy).await.unwrap_or_default();
+
+    let active_count = (assignments.len() as u32).max(usage.active_assignments);
+    let burn_rate = if usage.usage_rate_per_hour > 0.0 {
+        (usage.usage_rate_per_hour * 100.0).round() / 100.0
+    } else {
+        let sum: f64 = assignments.iter().map(|a| a.burn_rate_per_hour).sum();
+        (sum * 100.0).round() / 100.0
+    };
+    let balance = (usage.balance_ccu * 10.0).round() / 10.0;
+
+    let updated = {
+        let mut cfg = state.config.write().await;
+        let idx = cfg
+            .accounts
+            .iter()
+            .position(|a| a.is_active)
+            .or_else(|| {
+                cfg.accounts
+                    .iter()
+                    .position(|a| a.id == COLAB_CLI_ACCOUNT_ID)
+            });
+
+        let rec = if let Some(i) = idx {
+            let acc = &mut cfg.accounts[i];
+            acc.is_active = true;
+            acc.balance_ccu = balance;
+            acc.burn_rate_per_hour = burn_rate;
+            acc.active_machines = active_count;
+            acc.assignments = assignments;
+            acc.last_synced_at = Some(Utc::now());
+            acc.clone()
+        } else {
+            let fallback_email = if !cfg.gdrive.account_email.trim().is_empty() {
+                format!("{} (官方 Colab CLI)", cfg.gdrive.account_email.trim())
+            } else {
+                "Google Colab 官方 CLI 账号".to_string()
+            };
+            let new_acc = AccountRecord {
+                id: COLAB_CLI_ACCOUNT_ID.to_string(),
+                email: fallback_email,
+                is_active: true,
+                balance_ccu: balance,
+                burn_rate_per_hour: burn_rate,
+                active_machines: active_count,
+                assignments,
+                last_synced_at: Some(Utc::now()),
+            };
+            cfg.accounts.push(new_acc.clone());
+            new_acc
+        };
+
+        if persist_config {
+            let _ = state.vault.save_config(&cfg);
+        }
+        rec
+    };
+
+    {
+        let mut tel = state.telemetry.write().await;
+        tel.account_balance_ccu = updated.balance_ccu;
+        if tel.burn_rate_per_hour > 0.01 {
+            tel.remaining_hours = (updated.balance_ccu / tel.burn_rate_per_hour).floor();
+        }
+    }
+    state.emit_config(app).await;
+    state.emit_telemetry(app).await;
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1040,28 +988,12 @@ async fn refresh_all_accounts(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<AccountRecord>, String> {
-    let ids: Vec<String> = state
-        .config
-        .read()
-        .await
-        .accounts
-        .iter()
-        .map(|a| a.id.clone())
-        .collect();
-
-    for id in ids {
-        if let Err(e) = sync_single_account(&state, &id, None, false).await {
-            state
-                .logger
-                .warn("账号", format!("刷新账号 {id} 失败: {e}"));
-        }
+    if let Err(e) = sync_cli_account(&app, &state, true).await {
+        state
+            .logger
+            .warn("账号", format!("刷新官方 Colab CLI 账单失败: {e}"));
+        return Err(e);
     }
-    {
-        let cfg = state.config.read().await;
-        let _ = state.vault.save_config(&cfg);
-    }
-    state.emit_config(&app).await;
-    state.emit_telemetry(&app).await;
     Ok(state.config.read().await.accounts.clone())
 }
 
@@ -1085,7 +1017,7 @@ async fn switch_active_account(
     if let Some(active) = accounts.iter().find(|a| a.is_active) {
         state
             .logger
-            .info("账号", format!("已切换当前使用账号为 {}", active.email));
+            .info("账号", format!("已切换当前显示账号为 {}", active.email));
         let mut tel = state.telemetry.write().await;
         tel.account_balance_ccu = active.balance_ccu;
     }
@@ -1100,61 +1032,19 @@ async fn stop_account_machines(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> Result<String, String> {
-    let (oauth, proxy, assignments, email) = {
-        let cfg = state.config.read().await;
-        let acc = cfg
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .ok_or_else(|| "账号不存在".to_string())?;
-        (
-            cfg.oauth.clone(),
-            cfg.proxy.clone(),
-            acc.assignments.clone(),
-            acc.email.clone(),
-        )
-    };
-
-    let rt = state
-        .vault
-        .get_account_refresh_token(&account_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "未找到该账号凭证".to_string())?;
-    let client = state.http_client(&proxy).await?;
-    let access_token =
-        colab_api::refresh_access_token(&client, &oauth.client_id, &oauth.client_secret, &rt)
-            .await
-            .map_err(|e| e.to_string())?;
-
-    // Fetch live assignments in case local list is stale
-    let live = colab_api::list_assignments(&client, &access_token)
+    let _ = account_id;
+    let proxy = state.config.read().await.proxy.clone();
+    teardown_local_session(&app, &state).await;
+    let out = colab_cli::stop_all_sessions(&proxy)
         .await
-        .unwrap_or(assignments);
-    let mut stopped = 0_u32;
-    for item in &live {
-        if colab_api::unassign_runtime(&client, &access_token, &item.endpoint)
-            .await
-            .is_ok()
-        {
-            stopped += 1;
-        }
-    }
-
-    // If this account owns the active local session, tear down tunnel too
-    let is_current_session = {
-        let sess = state.session.lock().await;
-        sess.as_ref()
-            .map(|s| s.account_id == account_id)
-            .unwrap_or(false)
+        .map_err(|e| e.to_string())?;
+    let _ = sync_cli_account(&app, &state, true).await;
+    let msg = if out.is_empty() {
+        "已通过官方 Colab CLI 关停全部在线实例".to_string()
+    } else {
+        format!("已关停全部实例：{out}")
     };
-    if is_current_session {
-        teardown_local_session(&app, &state).await;
-    }
-
-    let _ = sync_single_account(&state, &account_id, Some(access_token), true).await;
-    let msg = format!("已关停 {email} 下 {stopped} 台计费机器");
     state.logger.info("账号", &msg);
-    state.emit_config(&app).await;
     Ok(msg)
 }
 
@@ -1164,6 +1054,8 @@ async fn delete_account(
     state: State<'_, Arc<AppState>>,
     account_id: String,
 ) -> Result<Vec<AccountRecord>, String> {
+    let proxy = state.config.read().await.proxy.clone();
+    let _ = colab_cli::logout(&proxy).await;
     let _ = state.vault.delete_account_refresh_token(&account_id);
     let accounts = {
         let mut cfg = state.config.write().await;
@@ -1179,7 +1071,9 @@ async fn delete_account(
             .map_err(|e| format!("保存配置失败: {e}"))?;
         cfg.accounts.clone()
     };
-    state.logger.info("账号", "已从保险箱移除账号及凭据");
+    state
+        .logger
+        .info("账号", "已退出官方 Colab CLI 登录并移除本地账号记录");
     state.emit_config(&app).await;
     Ok(accounts)
 }
@@ -1197,12 +1091,6 @@ async fn start_session(
     }
 
     let cfg = state.config.read().await.clone();
-    let active_acc = cfg
-        .accounts
-        .iter()
-        .find(|a| a.is_active)
-        .cloned()
-        .ok_or_else(|| "请先在「账号」页添加并启用一个 Google 账号".to_string())?;
     let selected_model = cfg
         .models
         .iter()
@@ -1210,46 +1098,22 @@ async fn start_session(
         .cloned()
         .ok_or_else(|| "请先选择一个有效模型".to_string())?;
 
-    let refresh_token = state
-        .vault
-        .get_account_refresh_token(&active_acc.id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "当前账号缺少 OAuth Refresh Token，请重新登录".to_string())?;
-
-    let client = state.http_client(&cfg.proxy).await?;
-    let access_token = colab_api::refresh_access_token(
-        &client,
-        &cfg.oauth.client_id,
-        &cfg.oauth.client_secret,
-        &refresh_token,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    colab_cli::check_version(&cfg.proxy)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let state_arc = Arc::clone(&state);
     let app_clone = app.clone();
-    let account_id = active_acc.id.clone();
-    let token_for_worker = access_token.clone();
 
     let worker = tokio::spawn(async move {
-        run_provision_and_monitor_loop(
-            app_clone,
-            state_arc,
-            account_id,
-            token_for_worker,
-            selected_model,
-        )
-        .await;
+        run_provision_and_monitor_loop(app_clone, state_arc, selected_model).await;
     });
 
     {
         let mut sess = state.session.lock().await;
         *sess = Some(ActiveSessionHandle {
-            account_id: active_acc.id,
-            access_token,
-            token_refreshed_at: Instant::now(),
-            runtime: None,
-            ssh: None,
+            session_name: None,
+            tunnel: None,
             worker_task: Some(worker),
             started_at: Instant::now(),
             burn_rate_per_hour: 0.0,
@@ -1259,11 +1123,11 @@ async fn start_session(
     {
         let mut tel = state.telemetry.write().await;
         tel.phase = SessionPhase::PollingGpu;
-        tel.status_title = "温和巡逻抢卡中...".to_string();
-        tel.status_subtitle = "按分卡策略自动规避 503 风控与 40GB 盲盒".to_string();
+        tel.status_title = "官方 Colab CLI 申卡中...".to_string();
+        tel.status_subtitle = "通过 Google 官方 google-colab-cli 申请目标显卡并验显存".to_string();
     }
     state.emit_telemetry(&app).await;
-    Ok("已启动自动抢卡与部署流水线".to_string())
+    Ok("已通过 Google 官方 Colab CLI 启动申卡与部署流水线".to_string())
 }
 
 #[tauri::command]
@@ -1299,12 +1163,6 @@ async fn stage_model_via_cpu(
     };
     state.emit_config(&app).await;
 
-    let active_acc = cfg
-        .accounts
-        .iter()
-        .find(|a| a.is_active)
-        .cloned()
-        .ok_or_else(|| "请先在「账号」页添加并启用一个 Google 账号".to_string())?;
     let selected_model = cfg
         .models
         .iter()
@@ -1330,48 +1188,23 @@ async fn stage_model_via_cpu(
         return Err("尚未配置 GCS 仓库，请先在「配置 → 云端持久化仓库」完成配置".to_string());
     }
 
-    let refresh_token = state
-        .vault
-        .get_account_refresh_token(&active_acc.id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "当前账号缺少 OAuth Refresh Token，请重新登录".to_string())?;
-
-    let client = state.http_client(&cfg.proxy).await?;
-    let access_token = colab_api::refresh_access_token(
-        &client,
-        &cfg.oauth.client_id,
-        &cfg.oauth.client_secret,
-        &refresh_token,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    colab_cli::check_version(&cfg.proxy)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let auto_gpu = auto_switch_to_gpu.unwrap_or(false);
     let state_arc = Arc::clone(&state);
     let app_clone = app.clone();
-    let account_id = active_acc.id.clone();
-    let token_for_worker = access_token.clone();
 
     let worker = tokio::spawn(async move {
-        run_cpu_stage_worker(
-            app_clone,
-            state_arc,
-            account_id,
-            token_for_worker,
-            selected_model,
-            auto_gpu,
-        )
-        .await;
+        run_cpu_stage_worker(app_clone, state_arc, selected_model, auto_gpu).await;
     });
 
     {
         let mut sess = state.session.lock().await;
         *sess = Some(ActiveSessionHandle {
-            account_id: active_acc.id,
-            access_token,
-            token_refreshed_at: Instant::now(),
-            runtime: None,
-            ssh: None,
+            session_name: None,
+            tunnel: None,
             worker_task: Some(worker),
             started_at: Instant::now(),
             burn_rate_per_hour: 0.07,
@@ -1383,7 +1216,7 @@ async fn stage_model_via_cpu(
         tel.phase = SessionPhase::DeployingModel;
         tel.gpu_name = "Colab CPU (低费率搬运)".to_string();
         tel.burn_rate_per_hour = 0.07;
-        tel.status_title = "申请低费率 CPU 实例中...".to_string();
+        tel.status_title = "申请官方 Colab CPU 实例中...".to_string();
         tel.status_subtitle = if auto_gpu {
             "CPU 下载入网盘后将自动释放并切 GPU 一键部署 API".to_string()
         } else {
@@ -1392,22 +1225,19 @@ async fn stage_model_via_cpu(
     }
     state.emit_telemetry(&app).await;
     Ok(if auto_gpu {
-        "已启动两段式流水线：CPU 搬运入盘 → 自动切 GPU 部署".to_string()
+        "已启动两段式流水线：官方 CLI CPU 搬运入盘 → 自动切 GPU 部署".to_string()
     } else {
-        "已启动 CPU 省点搬运任务（下载并上传至云盘）".to_string()
+        "已启动官方 CLI CPU 省点搬运任务（下载并上传至云盘）".to_string()
     })
 }
 
 async fn run_cpu_stage_worker(
     app: AppHandle,
     state: Arc<AppState>,
-    account_id: String,
-    mut access_token: String,
     model: ModelItem,
     auto_switch_to_gpu: bool,
 ) {
     const MAX_CPU_ATTEMPTS: u32 = 3;
-    const TOKEN_REFRESH_INTERVAL_SECS: u64 = 45 * 60;
 
     let cfg = state.config.read().await.clone();
     let client = match state.http_client(&cfg.proxy).await {
@@ -1419,82 +1249,31 @@ async fn run_cpu_stage_worker(
         }
     };
 
-    let keypair = {
-        let existing = state.vault.get_ssh_private_key().ok().flatten();
-        match load_or_generate_ed25519(existing.as_deref()) {
-            Ok(kp) => {
-                if existing.is_none() {
-                    let _ = state.vault.set_ssh_private_key(&kp.private_pem);
-                }
-                kp
-            }
-            Err(e) => {
-                abort_failed_session(&app, &state, "CPU 搬运失败", &format!("生成 SSH 密钥失败: {e}"))
-                    .await;
-                return;
-            }
-        }
-    };
-
-    let mut token_refreshed_at = Instant::now();
-    let mut cpu_established: Option<(AssignedRuntime, ActiveSshSession)> = None;
+    let sess_name = format!("deck-cpu-{}", &uuid::Uuid::new_v4().to_string()[..6]);
+    let mut created = false;
 
     for attempt in 1..=MAX_CPU_ATTEMPTS {
-        state
-            .logger
-            .info("云盘", format!("第 {attempt}/{MAX_CPU_ATTEMPTS} 次申请低费率 Colab CPU 实例..."));
-        match colab_api::assign_cpu_runtime(&client, &access_token).await {
-            Ok(rt) => {
-                state.logger.info(
-                    "SSH",
-                    format!("已分配 CPU 实例 {}，正在建立原生 SSH 隧道...", rt.endpoint),
-                );
-                match ActiveSshSession::connect_over_colab_ws(
-                    &rt.ssh_ws_url,
-                    &access_token,
-                    &rt.proxy_token,
-                    "root",
-                    Arc::clone(&keypair.private_key),
-                    &cfg.proxy,
-                )
-                .await
-                {
-                    Ok(ssh_sess) => {
-                        cpu_established = Some((rt, ssh_sess));
-                        break;
-                    }
-                    Err(e) => {
-                        state
-                            .logger
-                            .warn("SSH", format!("CPU 实例 SSH 握手失败，释放后重试: {e}"));
-                        let _ = colab_api::unassign_runtime(&client, &access_token, &rt.endpoint)
-                            .await;
-                    }
+        state.logger.info(
+            "云盘",
+            format!("第 {attempt}/{MAX_CPU_ATTEMPTS} 次通过官方 Colab CLI 申请 CPU 实例 ({sess_name})..."),
+        );
+        match colab_cli::create_session(&cfg.proxy, &sess_name, None, false).await {
+            Ok(out) => {
+                if !out.is_empty() {
+                    state.logger.info("云盘", &out);
                 }
-            }
-            Err(ColabError::Backoff { status, .. }) => {
-                let msg = format!("申请 CPU 触发 Google 限流 (HTTP {status})，已停止尝试");
-                state.logger.warn("合规", &msg);
-                abort_failed_session(&app, &state, "CPU 申请受限", &msg).await;
-                return;
-            }
-            Err(ColabError::Unauthorized) => {
-                match refresh_account_token(&state, &client, &account_id).await {
-                    Ok(fresh) => {
-                        access_token = fresh;
-                        token_refreshed_at = Instant::now();
-                        sync_session_token(&state, &access_token, token_refreshed_at).await;
-                    }
-                    Err(err) => {
-                        abort_failed_session(&app, &state, "账号授权已失效", &err).await;
-                        return;
-                    }
-                }
+                created = true;
+                break;
             }
             Err(e) => {
                 state
                     .logger
                     .warn("云盘", format!("申请 CPU 实例暂未成功: {e}"));
+                let lower = e.to_string().to_lowercase();
+                if lower.contains("429") || lower.contains("rate limit") {
+                    abort_failed_session(&app, &state, "CPU 申请受限", &e.to_string()).await;
+                    return;
+                }
             }
         }
         if attempt < MAX_CPU_ATTEMPTS {
@@ -1502,23 +1281,21 @@ async fn run_cpu_stage_worker(
         }
     }
 
-    let Some((runtime, ssh_sess)) = cpu_established else {
+    if !created {
         abort_failed_session(
             &app,
             &state,
             "未能申请到 CPU 实例",
-            "请稍后重试或直接启动 GPU 实例",
+            "请查看日志确认官方 Colab CLI 登录状态后重试",
         )
         .await;
         return;
-    };
+    }
 
-    let ssh_arc = Arc::new(Mutex::new(ssh_sess));
     {
         let mut sess = state.session.lock().await;
         if let Some(handle) = sess.as_mut() {
-            handle.runtime = Some(runtime.clone());
-            handle.ssh = Some(Arc::clone(&ssh_arc));
+            handle.session_name = Some(sess_name.clone());
             handle.burn_rate_per_hour = 0.07;
             handle.started_at = Instant::now();
         }
@@ -1549,29 +1326,16 @@ async fn run_cpu_stage_worker(
         tel.gpu_name = "Colab CPU (省点搬运中)".to_string();
         tel.status_title = "CPU 搬运大模型至云盘中...".to_string();
         tel.status_subtitle = format!("正在高速拉取 {} 并上传至云端硬盘", model.name);
-        tel.active_endpoint = Some(runtime.endpoint.clone());
+        tel.active_endpoint = Some(sess_name.clone());
     }
     state.emit_telemetry(&app).await;
 
-    let launch_res = {
-        let guard = ssh_arc.lock().await;
-        guard.exec_command(&script).await
-    };
-    match launch_res {
-        Ok((out, code)) if code != 0 => {
-            let detail = format!("下发 CPU 搬运脚本异常 (exit={code}): {}", out.trim());
-            state.logger.error("云盘", &detail);
-            let _ = colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
-            abort_failed_session(&app, &state, "CPU 搬运启动失败", &detail).await;
-            return;
-        }
-        Err(e) => {
-            state.logger.error("云盘", format!("下发 CPU 搬运脚本失败: {e}"));
-            let _ = colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
-            abort_failed_session(&app, &state, "CPU 搬运启动失败", &e.to_string()).await;
-            return;
-        }
-        Ok(_) => {}
+    if let Err(e) = colab_cli::exec_bash(&cfg.proxy, &sess_name, &script, 60).await {
+        let detail = format!("下发 CPU 搬运脚本失败: {e}");
+        state.logger.error("云盘", &detail);
+        let _ = colab_cli::stop_session(&cfg.proxy, &sess_name).await;
+        abort_failed_session(&app, &state, "CPU 搬运启动失败（已关机）", &detail).await;
+        return;
     }
 
     state.logger.info(
@@ -1580,22 +1344,15 @@ async fn run_cpu_stage_worker(
     );
 
     let started = Instant::now();
-    let mut tick = 0_u64;
-    let mut consecutive_ssh_errors = 0_u32;
+    let mut consecutive_errors = 0_u32;
     let mut last_log_tail = String::new();
 
     let (stage_ok, stage_msg) = loop {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        tick += 1;
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
 
-        // Unified single SSH channel probe (Disk/RAM/Upload progress + CPU stage status & logs)
-        let probe_res = {
-            let guard = ssh_arc.lock().await;
-            guard.exec_command(CPU_TELEMETRY_AND_STATUS_CMD).await
-        };
-        match probe_res {
+        match colab_cli::exec_bash(&cfg.proxy, &sess_name, CPU_TELEMETRY_AND_STATUS_CMD, 25).await {
             Ok((raw, _)) => {
-                consecutive_ssh_errors = 0;
+                consecutive_errors = 0;
                 let parsed = parse_telemetry_output(&raw);
                 let elapsed = started.elapsed().as_secs();
                 let cost = ((elapsed as f64 / 3600.0) * 0.07 * 100.0).round() / 100.0;
@@ -1635,64 +1392,35 @@ async fn run_cpu_stage_worker(
                 }
             }
             Err(e) => {
-                consecutive_ssh_errors += 1;
+                consecutive_errors += 1;
                 state.logger.warn(
-                    "SSH",
-                    format!("CPU 搬运探针失败 ({consecutive_ssh_errors}/3): {e}"),
+                    "云盘",
+                    format!("CPU 搬运探针失败 ({consecutive_errors}/3): {e}"),
                 );
-                if consecutive_ssh_errors >= 3 {
-                    break (false, format!("CPU 实例 SSH 连续 3 次失联，搬运中断: {e}"));
+                if consecutive_errors >= 3 {
+                    break (false, format!("CPU 实例连续 3 次失联，搬运中断: {e}"));
                 }
             }
         }
-
-        if token_refreshed_at.elapsed().as_secs() >= TOKEN_REFRESH_INTERVAL_SECS {
-            if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
-                access_token = fresh;
-                token_refreshed_at = Instant::now();
-                sync_session_token(&state, &access_token, token_refreshed_at).await;
-            }
-        }
-
-        if tick.is_multiple_of(12) {
-            let _ = colab_api::send_keep_alive(&client, &access_token, &runtime.endpoint).await;
-        }
     };
 
-    // Always tear down SSH and release the CPU VM immediately after staging finishes
     {
         let mut sess = state.session.lock().await;
         if let Some(handle) = sess.as_mut() {
-            handle.ssh = None;
-            handle.runtime = None;
+            handle.session_name = None;
         }
     }
-    if let Ok(ssh_mutex) = Arc::try_unwrap(ssh_arc) {
-        ssh_mutex.into_inner().shutdown();
-    }
-
-    let mut unassign_res = colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
-    if matches!(unassign_res, Err(ColabError::Unauthorized)) {
-        if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
-            access_token = fresh;
-            token_refreshed_at = Instant::now();
-            sync_session_token(&state, &access_token, token_refreshed_at).await;
-            unassign_res =
-                colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
-        }
-    }
-    match unassign_res {
+    match colab_cli::stop_session(&cfg.proxy, &sess_name).await {
         Ok(()) => state.logger.info(
             "云盘",
-            format!("CPU 搬运实例 {} 已自动关机释放", runtime.endpoint),
+            format!("CPU 搬运实例 {sess_name} 已通过官方 CLI 自动关机释放"),
         ),
         Err(e) => state.logger.error(
             "云盘",
-            format!("释放 CPU 实例 {} 失败，请在 Colab 网页核验: {e}", runtime.endpoint),
+            format!("释放 CPU 实例 {sess_name} 失败，请在 Colab 核验: {e}"),
         ),
     }
 
-    // Refresh Drive stats so the newly staged model immediately shows up in Settings
     if stage_ok && cfg.storage_backend == "gdrive" && cfg.gdrive.token_configured {
         if let Some(gd_auth) = resolve_gdrive_auth(&state, &client, &cfg).await {
             if let Ok(stats) = gdrive_store::fetch_drive_stats(
@@ -1726,7 +1454,6 @@ async fn run_cpu_stage_worker(
         return;
     }
 
-    // Seamlessly transition to GPU provisioning & deployment!
     state.logger.info(
         "抢卡",
         "CPU 搬运完成并已释放，正在无缝切换至 GPU 显卡实例部署模型与本地 API...",
@@ -1740,27 +1467,24 @@ async fn run_cpu_stage_worker(
         tel.gcs_upload = None;
     }
     state.emit_telemetry(&app).await;
-    run_provision_and_monitor_loop(app, state, account_id, access_token, model).await;
+    run_provision_and_monitor_loop(app, state, model).await;
 }
 
 async fn run_provision_and_monitor_loop(
     app: AppHandle,
     state: Arc<AppState>,
-    account_id: String,
-    mut access_token: String,
     model: ModelItem,
 ) {
     const MAX_POLL_ROUNDS: u32 = 6;
     const MAX_BLIND_BOX_REJECTIONS: u32 = 3;
-    const TOKEN_REFRESH_INTERVAL_SECS: u64 = 45 * 60;
-    const TELEMETRY_INTERVAL_SECS: u64 = 5;
-    const IDLE_KEEPALIVE_CUTOFF_SECS: u64 = 20 * 60;
+    const TELEMETRY_INTERVAL_SECS: u64 = 6;
 
     let cfg = state.config.read().await.clone();
     let client = match state.http_client(&cfg.proxy).await {
         Ok(c) => c,
         Err(e) => {
-            state.logger.error("抢卡", format!("HTTP 客户端初始化失败: {e}"));
+            abort_failed_session(&app, &state, "初始化失败", &format!("HTTP 客户端初始化失败: {e}"))
+                .await;
             return;
         }
     };
@@ -1769,37 +1493,20 @@ async fn run_provision_and_monitor_loop(
     state.logger.info(
         "抢卡",
         format!(
-            "开始为模型 [{}] 申请算力（上限 {MAX_POLL_ROUNDS} 轮，候选队列 {:?}）",
+            "开始通过官方 Colab CLI 为 [{}] 申请算力（上限 {MAX_POLL_ROUNDS} 轮，候选队列 {:?}）",
             model.name, candidates
         ),
     );
 
-    let keypair = {
-        let existing = state.vault.get_ssh_private_key().ok().flatten();
-        match load_or_generate_ed25519(existing.as_deref()) {
-            Ok(kp) => {
-                if existing.is_none() {
-                    let _ = state.vault.set_ssh_private_key(&kp.private_pem);
-                }
-                kp
-            }
-            Err(e) => {
-                state.logger.error("SSH", format!("生成 Ed25519 密钥失败: {e}"));
-                return;
-            }
-        }
-    };
-
-    let mut token_refreshed_at = Instant::now();
     let mut consecutive_503 = 0_u32;
     let mut blind_box_rejections = 0_u32;
     let mut round = 0_u32;
-    let mut established: Option<(AssignedRuntime, ActiveSshSession, String, u64)> = None;
+    let mut established: Option<(String, String, u64)> = None;
 
     while established.is_none() {
         if round >= MAX_POLL_ROUNDS {
             let msg = format!(
-                "已连续尝试 {MAX_POLL_ROUNDS} 轮仍未分配到目标显卡，已自动停止轮询（避免触发 Google 风控），请稍后手动重试"
+                "已连续尝试 {MAX_POLL_ROUNDS} 轮仍未分配到目标显卡，已自动停止轮询，请稍后手动重试"
             );
             state.logger.warn("合规", &msg);
             abort_failed_session(&app, &state, "轮询已自动停止", &msg).await;
@@ -1807,184 +1514,119 @@ async fn run_provision_and_monitor_loop(
         }
         round += 1;
 
-        if token_refreshed_at.elapsed().as_secs() >= TOKEN_REFRESH_INTERVAL_SECS {
-            if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
-                access_token = fresh;
-                token_refreshed_at = Instant::now();
-                sync_session_token(&state, &access_token, token_refreshed_at).await;
-            }
-        }
-
         for (idx, acc) in candidates.iter().enumerate() {
             if idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
-            state
-                .logger
-                .info("抢卡", format!("第 {round}/{MAX_POLL_ROUNDS} 轮尝试申请 {acc} 实例..."));
-            match colab_api::assign_runtime(&client, &access_token, acc).await {
-                Ok(rt) => {
+            let sess_name = format!("deck-gpu-{}", &uuid::Uuid::new_v4().to_string()[..6]);
+            let high_mem = acc.eq_ignore_ascii_case("A100") || acc.eq_ignore_ascii_case("T4");
+            state.logger.info(
+                "抢卡",
+                format!("第 {round}/{MAX_POLL_ROUNDS} 轮通过官方 CLI 申请 {acc} 实例 ({sess_name})..."),
+            );
+            match colab_cli::create_session(&cfg.proxy, &sess_name, Some(acc), high_mem).await {
+                Ok(out) => {
                     consecutive_503 = 0;
-                    state.logger.info(
-                        "SSH",
-                        format!("已分配实例 {} ({})，正在建立纯 Rust 原生 SSH 隧道...", rt.endpoint, rt.accelerator),
-                    );
+                    if !out.is_empty() {
+                        state.logger.info("抢卡", &out);
+                    }
                     {
                         let mut tel = state.telemetry.write().await;
                         tel.phase = SessionPhase::ConnectingSsh;
-                        tel.status_title = "建立原生 SSH 隧道...".to_string();
-                        tel.status_subtitle = format!("正在连接 {} 并校验显卡显存", rt.endpoint);
-                        tel.active_endpoint = Some(rt.endpoint.clone());
+                        tel.status_title = "校验显卡显存中...".to_string();
+                        tel.status_subtitle = format!("正在通过官方 CLI 探测 {sess_name} 真实显存");
+                        tel.active_endpoint = Some(sess_name.clone());
                     }
                     state.emit_telemetry(&app).await;
 
-                    match ActiveSshSession::connect_over_colab_ws(
-                        &rt.ssh_ws_url,
-                        &access_token,
-                        &rt.proxy_token,
-                        "root",
-                        Arc::clone(&keypair.private_key),
-                        &cfg.proxy,
-                    )
-                    .await
+                    match colab_cli::exec_bash(&cfg.proxy, &sess_name, TELEMETRY_PROBE_CMD, 35)
+                        .await
                     {
-                        Ok(ssh_sess) => {
-                            // Anti-blind-box GPU verification via nvidia-smi
-                            let probe = ssh_sess
-                                .exec_command(TELEMETRY_PROBE_CMD)
-                                .await
-                                .map(|(out, _)| parse_telemetry_output(&out));
-                            match probe {
-                                Ok(parsed) => {
-                                    if let Err(reason) = is_gpu_accepted(
-                                        model.kind,
-                                        &cfg.gpu_policy,
-                                        &parsed.gpu_name,
-                                        parsed.vram_total_mib,
-                                    ) {
-                                        blind_box_rejections += 1;
-                                        state.logger.warn("抢卡", &reason);
-                                        ssh_sess.shutdown();
-                                        let _ = colab_api::unassign_runtime(
-                                            &client,
-                                            &access_token,
-                                            &rt.endpoint,
-                                        )
-                                        .await;
-                                        if blind_box_rejections >= MAX_BLIND_BOX_REJECTIONS {
-                                            let msg = format!(
-                                                "连续拒收盲盒小卡达上限（{MAX_BLIND_BOX_REJECTIONS} 次），已自动停止以避免高频申卡/退卡触发 Colab 限制"
-                                            );
-                                            state.logger.warn("合规", &msg);
-                                            abort_failed_session(&app, &state, "已停止申卡（防风控）", &msg)
-                                                .await;
-                                            return;
-                                        }
-                                        continue;
-                                    }
-                                    state.logger.info(
-                                        "抢卡",
-                                        format!(
-                                            "验卡通过：{} ({:.1}GB VRAM)",
-                                            parsed.gpu_name,
-                                            parsed.vram_total_mib as f64 / 1024.0
-                                        ),
+                        Ok((raw, _)) => {
+                            let parsed = parse_telemetry_output(&raw);
+                            if let Err(reason) = is_gpu_accepted(
+                                model.kind,
+                                &cfg.gpu_policy,
+                                &parsed.gpu_name,
+                                parsed.vram_total_mib,
+                            ) {
+                                blind_box_rejections += 1;
+                                state.logger.warn("抢卡", &reason);
+                                let _ = colab_cli::stop_session(&cfg.proxy, &sess_name).await;
+                                if blind_box_rejections >= MAX_BLIND_BOX_REJECTIONS {
+                                    let msg = format!(
+                                        "连续拒收盲盒小卡达上限（{MAX_BLIND_BOX_REJECTIONS} 次），已自动停止"
                                     );
-                                    established = Some((
-                                        rt,
-                                        ssh_sess,
-                                        parsed.gpu_name,
-                                        parsed.vram_total_mib,
-                                    ));
-                                    break;
+                                    state.logger.warn("合规", &msg);
+                                    abort_failed_session(&app, &state, "已停止申卡（防风控）", &msg)
+                                        .await;
+                                    return;
                                 }
-                                Err(e) => {
-                                    state.logger.warn("SSH", format!("验卡探针失败: {e}"));
-                                    ssh_sess.shutdown();
-                                    let _ = colab_api::unassign_runtime(
-                                        &client,
-                                        &access_token,
-                                        &rt.endpoint,
-                                    )
-                                    .await;
-                                }
+                                continue;
                             }
-                        }
-                        Err(e) => {
-                            state
-                                .logger
-                                .warn("SSH", format!("原生 SSH 握手失败，释放实例后重试: {e}"));
-                            let _ = colab_api::unassign_runtime(
-                                &client,
-                                &access_token,
-                                &rt.endpoint,
-                            )
-                            .await;
-                        }
-                    }
-                }
-                Err(ColabError::Backoff { status, .. }) => {
-                    consecutive_503 += 1;
-                    state.logger.warn(
-                        "合规",
-                        format!(
-                            "触发 Google 限流/缺卡 (HTTP {status})，立即终止本轮其余候选并执行指数退避"
-                        ),
-                    );
-                    break;
-                }
-                Err(ColabError::Unauthorized) => {
-                    state
-                        .logger
-                        .warn("账号", "Colab 令牌已过期 (HTTP 401)，正在尝试刷新令牌...");
-                    match refresh_account_token(&state, &client, &account_id).await {
-                        Ok(fresh) => {
-                            access_token = fresh;
-                            token_refreshed_at = Instant::now();
-                            sync_session_token(&state, &access_token, token_refreshed_at).await;
+                            state.logger.info(
+                                "抢卡",
+                                format!(
+                                    "验卡通过：{} ({:.1}GB VRAM)",
+                                    parsed.gpu_name,
+                                    parsed.vram_total_mib as f64 / 1024.0
+                                ),
+                            );
+                            established = Some((sess_name, parsed.gpu_name, parsed.vram_total_mib));
                             break;
                         }
-                        Err(err) => {
-                            let msg = format!("刷新 Google 账号令牌失败，请重新授权登录: {err}");
-                            state.logger.error("账号", &msg);
-                            abort_failed_session(&app, &state, "账号授权已失效", &msg).await;
-                            return;
+                        Err(e) => {
+                            state.logger.warn("抢卡", format!("验卡探针失败，释放实例后重试: {e}"));
+                            let _ = colab_cli::stop_session(&cfg.proxy, &sess_name).await;
                         }
                     }
                 }
                 Err(e) => {
+                    let msg = e.to_string();
+                    let lower = msg.to_lowercase();
+                    if lower.contains("429")
+                        || lower.contains("503")
+                        || lower.contains("rate limit")
+                        || lower.contains("too many")
+                    {
+                        consecutive_503 += 1;
+                        state
+                            .logger
+                            .warn("合规", format!("触发限流/缺卡或额度限制，本轮退避: {msg}"));
+                        break;
+                    }
                     state
                         .logger
-                        .warn("抢卡", format!("申请 {acc} 暂未成功: {e}"));
+                        .warn("抢卡", format!("申请 {acc} 暂未成功: {msg}"));
                 }
             }
         }
 
         if established.is_none() && round < MAX_POLL_ROUNDS {
             let delay = next_poll_delay_secs(cfg.gpu_policy.poll_interval_secs, consecutive_503);
-            state
-                .logger
-                .info("抢卡", format!("本轮未命中目标大卡，温和等待 {delay} 秒后继续巡逻..."));
+            state.logger.info(
+                "抢卡",
+                format!("本轮未命中目标大卡，温和等待 {delay} 秒后继续巡逻..."),
+            );
             tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
         }
     }
 
-    let Some((runtime, mut ssh_sess, gpu_name, vram_mib)) = established else {
+    let Some((session_name, gpu_name, vram_mib)) = established else {
         return;
     };
 
-    // CRITICAL P0: Register runtime IMMEDIATELY before long download/deploy so clicking Stop ALWAYS unassigns the GPU!
+    // Register session_name IMMEDIATELY before long deploy so Stop ALWAYS releases the GPU!
     let burn_rate = default_burn_rate_for_gpu(&gpu_name);
     {
         let mut sess = state.session.lock().await;
         if let Some(handle) = sess.as_mut() {
-            handle.runtime = Some(runtime.clone());
+            handle.session_name = Some(session_name.clone());
             handle.burn_rate_per_hour = burn_rate;
             handle.started_at = Instant::now();
         }
     }
 
-    // Deploy remote inference engine (llama-server or ComfyUI)
     {
         let mut tel = state.telemetry.write().await;
         tel.phase = SessionPhase::DeployingModel;
@@ -2022,104 +1664,99 @@ async fn run_provision_and_monitor_loop(
         }
     };
 
-    state.logger.info("远端部署", "正在通过原生 SSH 下发模型启动脚本...");
-    let deploy_err: Option<String> = match ssh_sess.exec_command(&script).await {
-        Ok((out, code)) => {
+    state
+        .logger
+        .info("远端部署", "正在通过官方 Colab CLI 下发模型启动与健康检查脚本...");
+    match colab_cli::exec_bash(&cfg.proxy, &session_name, &script, 600).await {
+        Ok((out, _)) => {
             if !out.trim().is_empty() {
                 for line in out.lines().rev().take(6) {
-                    if code == 0 {
-                        state.logger.info("远端部署", line.trim());
-                    } else {
-                        state.logger.error("远端部署", line.trim());
-                    }
+                    state.logger.info("远端部署", line.trim());
                 }
             }
-            if code == 0 {
-                state
-                    .logger
-                    .info("远端部署", "远端安装、配置与健康检查全部通过 (exit=0)");
-                None
-            } else {
-                let tail = out
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("请查看日志详情")
-                    .trim();
-                Some(format!("远端引导失败 (exit={code}): {tail}"))
-            }
-        }
-        Err(e) => Some(format!("执行远端引导脚本失败: {e}")),
-    };
-
-    if let Some(err_msg) = deploy_err {
-        state.logger.error("远端部署", &err_msg);
-        ssh_sess.shutdown();
-        let mut unassign_res =
-            colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
-        if matches!(unassign_res, Err(ColabError::Unauthorized)) {
-            if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
-                access_token = fresh;
-                unassign_res =
-                    colab_api::unassign_runtime(&client, &access_token, &runtime.endpoint).await;
-            }
-        }
-        match unassign_res {
-            Ok(()) => state.logger.info(
-                "抢卡",
-                format!("部署失败，已自动释放显卡实例 {}（止损停扣点）", runtime.endpoint),
-            ),
-            Err(e) => state.logger.error(
-                "抢卡",
-                format!("部署失败且释放实例 {} 异常，请立即去 Colab 网页停机: {e}", runtime.endpoint),
-            ),
-        }
-        abort_failed_session(&app, &state, "远端部署失败（已自动关机）", &err_msg).await;
-        return;
-    }
-
-    // Start local TCP port forward into the fixed gateway / ComfyUI port
-    let (remote_port, bind_port) = match model.kind {
-        ModelKind::Llm => (8080_u32, 0_u16),
-        ModelKind::Image | ModelKind::Video => (8188_u32, 18488_u16),
-    };
-    match ssh_sess
-        .start_local_forward(bind_port, "127.0.0.1".to_string(), remote_port)
-        .await
-    {
-        Ok(local_port) => {
-            if model.kind == ModelKind::Llm {
-                state
-                    .gateway
-                    .set_upstream(Some(format!("http://127.0.0.1:{local_port}")), Some(model.id.clone()));
-                state.logger.info(
-                    "网关",
-                    format!(
-                        "隧道已接通：127.0.0.1:{} -> 原生 SSH -> 远端 8080，固定地址 http://127.0.0.1:{}/v1 已就绪",
-                        local_port, cfg.local_gateway_port
-                    ),
-                );
-            } else {
-                state.logger.info(
-                    "网关",
-                    format!("ComfyUI 已通过原生 SSH 映射到本地 http://127.0.0.1:{local_port}"),
-                );
-            }
+            state
+                .logger
+                .info("远端部署", "远端安装、配置与健康检查全部通过 (exit=0)");
         }
         Err(e) => {
-            state.logger.error("SSH", format!("本地端口转发失败: {e}"));
+            let err_msg = format!("远端引导失败: {e}");
+            state.logger.error("远端部署", &err_msg);
+            match colab_cli::stop_session(&cfg.proxy, &session_name).await {
+                Ok(()) => state.logger.info(
+                    "抢卡",
+                    format!("部署失败，已自动释放显卡实例 {session_name}（止损停扣点）"),
+                ),
+                Err(se) => state.logger.error(
+                    "抢卡",
+                    format!("部署失败且释放实例 {session_name} 异常: {se}"),
+                ),
+            }
+            abort_failed_session(&app, &state, "远端部署失败（已自动关机）", &err_msg).await;
+            return;
         }
     }
 
-    let ssh_arc = Arc::new(Mutex::new(ssh_sess));
+    // Start single official OpenSSH port-forward tunnel via `colab ssh --proxy-mode`
+    let probe_port = if model.kind == ModelKind::Llm {
+        LOCAL_LLM_FORWARD_PORT
+    } else {
+        LOCAL_COMFY_FORWARD_PORT
+    };
+    let config_dir = vault_config_dir(&state.vault);
+    state.logger.info(
+        "SSH",
+        "正在通过官方 `colab ssh --proxy-mode` 建立本地端口转发隧道...",
+    );
+    let tunnel = match colab_cli::start_port_forward_tunnel(
+        &cfg.proxy,
+        &config_dir,
+        &session_name,
+        LOCAL_LLM_FORWARD_PORT,
+        LOCAL_COMFY_FORWARD_PORT,
+        probe_port,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            let err_msg = format!("建立官方 SSH 端口转发失败: {e}");
+            state.logger.error("SSH", &err_msg);
+            let _ = colab_cli::stop_session(&cfg.proxy, &session_name).await;
+            abort_failed_session(&app, &state, "端口转发失败（已自动关机）", &err_msg).await;
+            return;
+        }
+    };
+
+    if model.kind == ModelKind::Llm {
+        state.gateway.set_upstream(
+            Some(format!("http://127.0.0.1:{LOCAL_LLM_FORWARD_PORT}")),
+            Some(model.id.clone()),
+        );
+        state.logger.info(
+            "网关",
+            format!(
+                "隧道已接通：127.0.0.1:{LOCAL_LLM_FORWARD_PORT} -> 官方 colab ssh -> 远端 8080，固定地址 http://127.0.0.1:{}/v1 已就绪",
+                cfg.local_gateway_port
+            ),
+        );
+    } else {
+        state.gateway.set_upstream(None, Some(model.id.clone()));
+        state.logger.info(
+            "网关",
+            format!(
+                "ComfyUI 已通过官方 colab ssh 映射到本地 http://127.0.0.1:{LOCAL_COMFY_FORWARD_PORT}"
+            ),
+        );
+    }
+
+    let tunnel_arc = Arc::new(Mutex::new(tunnel));
     {
         let mut sess = state.session.lock().await;
         if let Some(handle) = sess.as_mut() {
-            handle.ssh = Some(Arc::clone(&ssh_arc));
+            handle.tunnel = Some(Arc::clone(&tunnel_arc));
         }
     }
 
-    // Mark Online
     {
         let mut tel = state.telemetry.write().await;
         tel.phase = SessionPhase::Online;
@@ -2151,28 +1788,53 @@ async fn run_provision_and_monitor_loop(
         };
     }
     state.emit_telemetry(&app).await;
-    let _ = sync_single_account(&state, &account_id, Some(access_token.clone()), true).await;
-    state.emit_config(&app).await;
+    let _ = sync_cli_account(&app, &state, true).await;
 
-    // Continuous 5-second telemetry + activity-gated keep-alive & automatic OAuth token refresh loop
+    // Continuous 6-second telemetry & tunnel liveness monitoring loop
     let started = Instant::now();
-    let online_started_epoch = now_epoch_secs();
     state.gateway.touch_activity();
-    let mut tick = 0_u64;
-    let mut consecutive_ssh_errors = 0_u32;
-    let mut idle_notice_logged = false;
+    let mut consecutive_probe_errors = 0_u32;
+
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(TELEMETRY_INTERVAL_SECS)).await;
-        tick += 1;
 
-        let probe_res = {
-            let guard = ssh_arc.lock().await;
-            guard.exec_command(TELEMETRY_PROBE_CMD).await
+        // Auto-recover SSH port-forward tunnel once if it dropped unexpectedly
+        let tunnel_alive = {
+            let mut t = tunnel_arc.lock().await;
+            t.is_alive()
         };
+        if !tunnel_alive {
+            state
+                .logger
+                .warn("SSH", "检测到本地端口转发隧道已断开，正在尝试自动重连...");
+            let latest_proxy = state.config.read().await.proxy.clone();
+            match colab_cli::start_port_forward_tunnel(
+                &latest_proxy,
+                &config_dir,
+                &session_name,
+                LOCAL_LLM_FORWARD_PORT,
+                LOCAL_COMFY_FORWARD_PORT,
+                probe_port,
+            )
+            .await
+            {
+                Ok(fresh) => {
+                    let mut t = tunnel_arc.lock().await;
+                    *t = fresh;
+                    state.logger.info("SSH", "端口转发隧道已自动重连恢复");
+                }
+                Err(e) => {
+                    state
+                        .logger
+                        .warn("SSH", format!("端口转发重连失败: {e}"));
+                }
+            }
+        }
 
-        match probe_res {
+        let latest_proxy = state.config.read().await.proxy.clone();
+        match colab_cli::exec_bash(&latest_proxy, &session_name, TELEMETRY_PROBE_CMD, 25).await {
             Ok((raw, _)) => {
-                consecutive_ssh_errors = 0;
+                consecutive_probe_errors = 0;
                 let parsed = parse_telemetry_output(&raw);
                 let elapsed = started.elapsed().as_secs();
                 let cost = ((elapsed as f64 / 3600.0) * burn_rate * 10.0).round() / 10.0;
@@ -2203,77 +1865,24 @@ async fn run_provision_and_monitor_loop(
                 state.emit_telemetry(&app).await;
             }
             Err(e) => {
-                consecutive_ssh_errors += 1;
+                consecutive_probe_errors += 1;
                 state.logger.warn(
                     "SSH",
-                    format!("在线遥测探针失败 ({consecutive_ssh_errors}/3): {e}"),
+                    format!("在线遥测探针失败 ({consecutive_probe_errors}/3): {e}"),
                 );
-                if consecutive_ssh_errors >= 3 {
-                    let msg = "SSH 隧道连续 3 次探测失败，云端实例可能已断线或被回收，请核验 Colab 状态";
+                if consecutive_probe_errors >= 3 {
+                    let msg = "云端实例连续 3 次探测失败，可能已断线或被回收，请核验 Colab 状态";
                     state.logger.error("SSH", msg);
                     state.gateway.set_upstream(None, None);
-                    abort_failed_session(&app, &state, "SSH 连接已断开", msg).await;
+                    {
+                        let mut t = tunnel_arc.lock().await;
+                        t.close().await;
+                    }
+                    abort_failed_session(&app, &state, "云端连接已断开", msg).await;
                     return;
                 }
             }
         }
-
-        // Proactively refresh Colab OAuth access_token every 45 minutes so keep-alive and shutdown unassign never fail with 401
-        if token_refreshed_at.elapsed().as_secs() >= TOKEN_REFRESH_INTERVAL_SECS {
-            match refresh_account_token(&state, &client, &account_id).await {
-                Ok(fresh) => {
-                    access_token = fresh;
-                    token_refreshed_at = Instant::now();
-                    sync_session_token(&state, &access_token, token_refreshed_at).await;
-                }
-                Err(e) => {
-                    state
-                        .logger
-                        .warn("账号", format!("定时刷新 Colab 访问令牌失败: {e}"));
-                }
-            }
-        }
-
-        // Send Colab keep-alive every 60 seconds (12 * 5s) ONLY while user has recent real activity (<= 20 min idle)
-        if tick.is_multiple_of(12) {
-            let gw_last = state.gateway.last_activity_epoch_secs();
-            let fwd_last = {
-                let guard = ssh_arc.lock().await;
-                guard.last_forward_activity_epoch_secs()
-            };
-            let last_active = gw_last.max(fwd_last).max(online_started_epoch);
-            let idle_secs = now_epoch_secs().saturating_sub(last_active);
-            if idle_secs <= IDLE_KEEPALIVE_CUTOFF_SECS {
-                idle_notice_logged = false;
-                if let Err(ColabError::Unauthorized) =
-                    colab_api::send_keep_alive(&client, &access_token, &runtime.endpoint).await
-                {
-                    if let Ok(fresh) = refresh_account_token(&state, &client, &account_id).await {
-                        access_token = fresh;
-                        token_refreshed_at = Instant::now();
-                        sync_session_token(&state, &access_token, token_refreshed_at).await;
-                    }
-                }
-            } else if !idle_notice_logged {
-                idle_notice_logged = true;
-                state.logger.warn(
-                    "合规",
-                    "检测到连续空闲超过 20 分钟，已停止发送自动 keep-alive，以遵守 Colab 空闲回收策略并避免空转扣点",
-                );
-            }
-        }
-    }
-}
-
-async fn sync_session_token(
-    state: &Arc<AppState>,
-    access_token: &str,
-    refreshed_at: Instant,
-) {
-    let mut sess = state.session.lock().await;
-    if let Some(handle) = sess.as_mut() {
-        handle.access_token = access_token.to_string();
-        handle.token_refreshed_at = refreshed_at;
     }
 }
 
@@ -2306,11 +1915,16 @@ async fn hot_restart_session(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
-    let ssh_arc = {
+    let (session_name, tunnel_opt) = {
         let sess = state.session.lock().await;
-        sess.as_ref()
-            .and_then(|s| s.ssh.clone())
-            .ok_or_else(|| "当前没有在线的原生 SSH 会话，无法热重启".to_string())?
+        let handle = sess
+            .as_ref()
+            .ok_or_else(|| "当前没有在线的显卡会话，无法热重启".to_string())?;
+        let name = handle
+            .session_name
+            .clone()
+            .ok_or_else(|| "当前会话尚未就绪，无法热重启".to_string())?;
+        (name, handle.tunnel.clone())
     };
 
     let cfg = state.config.read().await.clone();
@@ -2346,52 +1960,60 @@ async fn hot_restart_session(
         }
     };
 
-    state
-        .logger
-        .info("远端部署", format!("保留当前 GPU 显卡，正在热重启并加载 [{}]...", model.name));
-    let mut guard = ssh_arc.lock().await;
-    let (out, code) = guard
-        .exec_command(&script)
+    state.logger.info(
+        "远端部署",
+        format!("保留当前 GPU 显卡，正在通过官方 CLI 热重启并加载 [{}]...", model.name),
+    );
+    colab_cli::exec_bash(&cfg.proxy, &session_name, &script, 600)
         .await
         .map_err(|e| format!("热重启失败: {e}"))?;
-    if code != 0 {
-        let tail = out
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("请查看日志")
-            .trim();
-        let err = format!("热重启引导失败 (exit={code}): {tail}");
-        state.logger.error("远端部署", &err);
-        return Err(err);
+
+    // Verify port-forward tunnel is still alive (already forwards both 18401->8080 and 18488->8188)
+    let probe_port = if model.kind == ModelKind::Llm {
+        LOCAL_LLM_FORWARD_PORT
+    } else {
+        LOCAL_COMFY_FORWARD_PORT
+    };
+    let need_rebind = if let Some(ref t_arc) = tunnel_opt {
+        let mut t = t_arc.lock().await;
+        !t.is_alive()
+    } else {
+        true
+    };
+    if need_rebind {
+        let config_dir = vault_config_dir(&state.vault);
+        let fresh = colab_cli::start_port_forward_tunnel(
+            &cfg.proxy,
+            &config_dir,
+            &session_name,
+            LOCAL_LLM_FORWARD_PORT,
+            LOCAL_COMFY_FORWARD_PORT,
+            probe_port,
+        )
+        .await
+        .map_err(|e| format!("热重启重建端口转发失败: {e}"))?;
+        if let Some(t_arc) = tunnel_opt {
+            let mut t = t_arc.lock().await;
+            *t = fresh;
+        } else {
+            let mut sess = state.session.lock().await;
+            if let Some(handle) = sess.as_mut() {
+                handle.tunnel = Some(Arc::new(Mutex::new(fresh)));
+            }
+        }
     }
 
-    // Ensure local port forward & gateway upstream match the new model's kind (handles LLM <-> ComfyUI switch)
     match model.kind {
         ModelKind::Llm => {
-            let local_port = guard
-                .start_local_forward(0, "127.0.0.1".to_string(), 8080)
-                .await
-                .map_err(|e| format!("热重启建立 LLM 转发失败: {e}"))?;
             state.gateway.set_upstream(
-                Some(format!("http://127.0.0.1:{local_port}")),
+                Some(format!("http://127.0.0.1:{LOCAL_LLM_FORWARD_PORT}")),
                 Some(model.id.clone()),
             );
         }
         ModelKind::Image | ModelKind::Video => {
             state.gateway.set_upstream(None, Some(model.id.clone()));
-            if let Err(e) = guard
-                .start_local_forward(18488, "127.0.0.1".to_string(), 8188)
-                .await
-            {
-                // Port 18488 may already be bound by our own session's existing ComfyUI forward
-                state
-                    .logger
-                    .info("网关", format!("ComfyUI 本地转发复用或提示: {e}"));
-            }
         }
     }
-    drop(guard);
 
     {
         let mut tel = state.telemetry.write().await;
@@ -2434,72 +2056,49 @@ async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
         if let Some(worker) = handle.worker_task {
             worker.abort();
         }
-        // Flush pending ComfyUI outputs & workflows to Google Drive before destroying the VM
-        if let Some(ssh_arc) = handle.ssh.as_ref() {
-            let flush = tokio::time::timeout(std::time::Duration::from_secs(25), async {
-                let guard = ssh_arc.lock().await;
-                guard.exec_command(FLUSH_SYNC_CMD).await
-            })
-            .await;
-            if matches!(flush, Ok(Ok((ref out, _))) if out.contains("SYNC_FLUSH_OK")) {
-                state.logger.info(
-                    "云盘",
-                    "关机前已将 ComfyUI 作品与工作流同步至 Google Drive，并已擦除远端临时凭证",
-                );
-            } else if matches!(flush, Ok(Ok((ref out, _))) if out.contains("SYNC_FLUSH_FAILED")) {
-                state.logger.warn(
-                    "云盘",
-                    "关机前强制同步作品未完全成功（远端临时凭证已擦除），请在网盘核对最新作品",
-                );
+        let proxy = state.config.read().await.proxy.clone();
+
+        if let Some(ref session_name) = handle.session_name {
+            // Flush pending ComfyUI outputs & workflows to Google Drive and wipe remote rclone.conf
+            match colab_cli::exec_bash(&proxy, session_name, FLUSH_SYNC_CMD, 35).await {
+                Ok((out, _)) if out.contains("SYNC_FLUSH_OK") => {
+                    state.logger.info(
+                        "云盘",
+                        "关机前已将 ComfyUI 作品与工作流同步至 Google Drive，并已擦除远端临时凭证",
+                    );
+                }
+                Ok((out, _)) if out.contains("SYNC_FLUSH_FAILED") => {
+                    state.logger.warn(
+                        "云盘",
+                        "关机前强制同步作品未完全成功（远端临时凭证已擦除），请在网盘核对最新作品",
+                    );
+                }
+                _ => {}
             }
         }
-        let mut shutdown_token = handle.access_token;
-        if let Some(rt) = handle.runtime {
-            let proxy = state.config.read().await.proxy.clone();
-            if let Ok(client) = state.http_client(&proxy).await {
-                if handle.token_refreshed_at.elapsed().as_secs() >= 45 * 60 {
-                    if let Ok(fresh) =
-                        refresh_account_token(state, &client, &handle.account_id).await
-                    {
-                        shutdown_token = fresh;
-                    }
+
+        if let Some(t_arc) = handle.tunnel {
+            let mut t = t_arc.lock().await;
+            t.close().await;
+        }
+
+        if let Some(session_name) = handle.session_name {
+            match colab_cli::stop_session(&proxy, &session_name).await {
+                Ok(()) => {
+                    state.logger.info(
+                        "抢卡",
+                        format!("已通过官方 Colab CLI 关机释放：{session_name}（停止扣点）"),
+                    );
                 }
-                let mut res =
-                    colab_api::unassign_runtime(&client, &shutdown_token, &rt.endpoint).await;
-                if matches!(res, Err(ColabError::Unauthorized)) {
-                    if let Ok(fresh) =
-                        refresh_account_token(state, &client, &handle.account_id).await
-                    {
-                        shutdown_token = fresh;
-                        res = colab_api::unassign_runtime(&client, &shutdown_token, &rt.endpoint)
-                            .await;
-                    }
-                }
-                match res {
-                    Ok(()) => {
-                        state.logger.info(
-                            "抢卡",
-                            format!("已发送关机释放指令：{}（停止扣点）", rt.endpoint),
-                        );
-                    }
-                    Err(e) => {
-                        state.logger.error(
-                            "抢卡",
-                            format!(
-                                "释放实例 {} 失败，请立即在 Colab 网页确认停机以免继续扣点: {e}",
-                                rt.endpoint
-                            ),
-                        );
-                    }
+                Err(e) => {
+                    state.logger.error(
+                        "抢卡",
+                        format!("释放实例 {session_name} 失败，请在 Colab 核验停机: {e}"),
+                    );
                 }
             }
         }
-        if let Some(ssh_arc) = handle.ssh {
-            if let Ok(ssh_mutex) = Arc::try_unwrap(ssh_arc) {
-                ssh_mutex.into_inner().shutdown();
-            }
-        }
-        let _ = sync_single_account(state, &handle.account_id, Some(shutdown_token), true).await;
+        let _ = sync_cli_account(app, state, true).await;
     }
 
     {
@@ -2606,7 +2205,8 @@ pub fn run() {
     let vault = Arc::new(Vault::new().expect("initialize local vault"));
     let initial_cfg = vault.load_config().unwrap_or_default();
     let local_api_key = vault.get_or_create_local_api_key();
-    let logger = Arc::new(AppLogger::new());
+    let log_path = vault_config_dir(&vault).join("logs").join("app.log");
+    let logger = Arc::new(AppLogger::with_log_file(log_path));
     let gateway = Arc::new(GatewayState::new(
         local_api_key.clone(),
         initial_cfg.selected_model_id.clone(),
