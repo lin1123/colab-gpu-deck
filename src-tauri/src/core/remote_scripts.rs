@@ -306,24 +306,26 @@ if [ "$READY" != "1" ]; then
   exit 1
 fi
 
-# 6. Async background upload with real live percentage parsing
+# 6. Async background upload with real live percentage parsing (always clears banner on exit)
 if [ "$NEED_UPLOAD" = "1" ]; then
   rm -f /tmp/gcs_upload.log
   (
+    trap 'echo "DONE" > /tmp/gcs_upload.log' EXIT
     BASE_NAME=$(basename "$MAIN_GGUF")
     echo "1/1|$BASE_NAME|5" > /tmp/gcs_upload.log
     if [ "$UPLOAD_TARGET" = "gdrive" ]; then
-      rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_PREFIX" 2>&1 \
-        | while IFS= read -r line; do
-            PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
-            if [ -n "$PCT" ]; then
-              echo "1/1|$BASE_NAME|$PCT" > /tmp/gcs_upload.log
-            fi
-          done
+      (
+        rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_PREFIX" 2>&1 \
+          | while IFS= read -r line; do
+              PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
+              if [ -n "$PCT" ]; then
+                echo "1/1|$BASE_NAME|$PCT" > /tmp/gcs_upload.log
+              fi
+            done
+      ) || true
     else
       s5cmd cp "$MODEL_DIR/*" "$GCS_PREFIX/" >/dev/null 2>&1 || true
     fi
-    echo "DONE" > /tmp/gcs_upload.log
   ) </dev/null >/dev/null 2>&1 &
 fi
 
@@ -548,27 +550,30 @@ if [ "$READY" != "1" ]; then
   exit 1
 fi
 
-# 6. Async background upload of newly downloaded model weights with live percentage parsing
+# 6. Async background upload of newly downloaded model weights with live percentage parsing (always clears banner on exit)
 if [ "$NEED_UPLOAD" = "1" ]; then
   rm -f /tmp/gcs_upload.log
   (
+    trap 'echo "DONE" > /tmp/gcs_upload.log' EXIT
     echo "1/1|$MODEL_ID|5" > /tmp/gcs_upload.log
     if [ "$UPLOAD_TARGET" = "gdrive" ]; then
-      rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_MODEL_PREFIX" 2>&1 \
-        | while IFS= read -r line; do
-            PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
-            if [ -n "$PCT" ]; then
-              echo "1/1|$MODEL_ID|$PCT" > /tmp/gcs_upload.log
-            fi
-          done
+      (
+        rclone copy --config "$RCLONE_CONF" --tpslimit 6 --tpslimit-burst 12 --transfers 3 --drive-chunk-size 128M --stats 3s --stats-one-line -v "$MODEL_DIR" "$GDRIVE_MODEL_PREFIX" 2>&1 \
+          | while IFS= read -r line; do
+              PCT=$(printf '%s' "$line" | grep -oE '[0-9]+%' | head -n1 | tr -d '%' || true)
+              if [ -n "$PCT" ]; then
+                echo "1/1|$MODEL_ID|$PCT" > /tmp/gcs_upload.log
+              fi
+            done
+      ) || true
     else
       s5cmd cp "$MODEL_DIR/*" "$GCS_MODEL_PREFIX/" >/dev/null 2>&1 || true
     fi
-    echo "DONE" > /tmp/gcs_upload.log
   ) </dev/null >/dev/null 2>&1 &
 fi
 
 # 7. Race-free 15s change-detected incremental backup for generated images/videos & workflows:
+#    - Uses flock to prevent concurrent overlap between periodic loop, manual sync, and shutdown flush
 #    - Only hashes stable files (>=3s old) on periodic runs, so files currently being written are NEVER skipped forever
 #    - Checks rclone exit status before advancing STATE_FILE, guaranteeing automatic retry on transient Drive errors
 if [ "$GDRIVE_SYNC_OUTPUTS" = "1" ]; then
@@ -576,6 +581,10 @@ if [ "$GDRIVE_SYNC_OUTPUTS" = "1" ]; then
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="/content/colab_deck/bin:\$PATH"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>/tmp/colab_deck_sync.lock
+  flock -w 20 9 || exit 0
+fi
 STATE_FILE="/tmp/colab_deck_sync.sha"
 STATUS_FILE="/tmp/gdrive_sync_status.log"
 FORCE_MODE="\${{1:-}}"
@@ -670,8 +679,8 @@ pub const TELEMETRY_PROBE_CMD: &str = r#"nvidia-smi --query-gpu=name,utilization
 /// Combined single-channel probe for CPU staging worker (replaces 2 separate SSH channels per 5s tick).
 pub const CPU_TELEMETRY_AND_STATUS_CMD: &str = r#"echo 'CPU,0,0,0,0,0'; echo '---MEM---'; free -m | awk '/Mem:/ {print $3","$2}'; echo '---DISK---'; df -BG / | awk 'NR==2 {gsub("G",""); print $3","$2}'; echo '---GCS---'; cat /tmp/gcs_upload.log 2>/dev/null || echo 'NONE'; echo '---SYNC---'; echo 'NONE'; echo '---CPUSTAGE---'; cat /tmp/cpu_stage.status 2>/dev/null || echo 'RUNNING'; echo '---LOG---'; tail -n 3 /tmp/cpu_stage.log 2>/dev/null || true"#;
 
-/// Flushes any pending ComfyUI outputs & workflows to Google Drive and wipes remote rclone.conf before unassigning the VM.
-pub const FLUSH_SYNC_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh ]; then /content/colab_deck/sync_outputs.sh --force && rm -f /content/colab_deck/rclone.conf && echo "SYNC_FLUSH_OK"; else rm -f /content/colab_deck/rclone.conf; echo "NO_SYNC_SCRIPT"; fi"#;
+/// Flushes any pending ComfyUI outputs & workflows to Google Drive and ALWAYS wipes remote rclone.conf before unassigning the VM.
+pub const FLUSH_SYNC_CMD: &str = r#"pkill -f "colab_deck_sync_loop" >/dev/null 2>&1 || true; if [ -x /content/colab_deck/sync_outputs.sh ]; then SYNC_EC=0; /content/colab_deck/sync_outputs.sh --force || SYNC_EC=$?; rm -f /content/colab_deck/rclone.conf; if [ "$SYNC_EC" = "0" ]; then echo "SYNC_FLUSH_OK"; else echo "SYNC_FLUSH_FAILED:$SYNC_EC"; fi; else rm -f /content/colab_deck/rclone.conf; echo "NO_SYNC_SCRIPT"; fi"#;
 
 /// Triggers an immediate forced sync of ComfyUI outputs & workflows without deleting rclone.conf (used while online).
 pub const MANUAL_SYNC_NOW_CMD: &str = r#"if [ -x /content/colab_deck/sync_outputs.sh ]; then /content/colab_deck/sync_outputs.sh --force && cat /tmp/gdrive_sync_status.log 2>/dev/null || echo "SYNC_NOW_OK"; else echo "NO_SYNC_SCRIPT"; fi"#;
@@ -991,10 +1000,12 @@ mod tests {
         assert!(script.contains("comfy_outputs"));
         assert!(script.contains("comfy_user"));
         assert!(script.contains("sync_outputs.sh"));
+        assert!(script.contains("flock -w 20 9"));
         assert!(script.contains("SYNC_OK=1"));
         assert!(script.contains("--min-age 3s"));
         assert!(script.contains("gdrive_sync_status.log"));
         assert!(FLUSH_SYNC_CMD.contains("rm -f /content/colab_deck/rclone.conf"));
+        assert!(FLUSH_SYNC_CMD.contains("SYNC_FLUSH_FAILED"));
     }
 
     #[test]

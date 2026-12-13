@@ -1282,13 +1282,18 @@ async fn stage_model_via_cpu(
 
     let cfg = {
         let mut guard = state.config.write().await;
-        if let Some(mid) = model_id.filter(|s| !s.trim().is_empty()) {
-            if let Some(found) = guard.models.iter().find(|m| m.id == mid) {
-                guard.selected_mode = found.kind;
-                guard.selected_model_id = found.id.clone();
-                state.gateway.set_model_id(guard.selected_model_id.clone());
-                let _ = state.vault.save_config(&guard);
-            }
+        let picked = model_id.filter(|s| !s.trim().is_empty()).and_then(|mid| {
+            guard
+                .models
+                .iter()
+                .find(|m| m.id == mid)
+                .map(|m| (m.kind, m.id.clone()))
+        });
+        if let Some((kind, id)) = picked {
+            guard.selected_mode = kind;
+            guard.selected_model_id = id;
+            state.gateway.set_model_id(guard.selected_model_id.clone());
+            let _ = state.vault.save_config(&guard);
         }
         guard.clone()
     };
@@ -1577,11 +1582,9 @@ async fn run_cpu_stage_worker(
     let started = Instant::now();
     let mut tick = 0_u64;
     let mut consecutive_ssh_errors = 0_u32;
-    let mut stage_ok = false;
-    let mut stage_msg = String::new();
     let mut last_log_tail = String::new();
 
-    loop {
+    let (stage_ok, stage_msg) = loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         tick += 1;
 
@@ -1623,17 +1626,11 @@ async fn run_cpu_stage_worker(
                     }
 
                     if status_line == "DONE" {
-                        stage_ok = true;
-                        stage_msg = format!("{} 已通过 CPU 完整存入云盘", model.name);
-                        break;
+                        break (true, format!("{} 已通过 CPU 完整存入云盘", model.name));
                     } else if status_line == "ALREADY_CACHED" {
-                        stage_ok = true;
-                        stage_msg = format!("{} 云盘中已存在缓存，无需重复搬运", model.name);
-                        break;
+                        break (true, format!("{} 云盘中已存在缓存，无需重复搬运", model.name));
                     } else if status_line.starts_with("FAILED") {
-                        stage_ok = false;
-                        stage_msg = format!("CPU 搬运失败 ({status_line}): {log_tail}");
-                        break;
+                        break (false, format!("CPU 搬运失败 ({status_line}): {log_tail}"));
                     }
                 }
             }
@@ -1644,9 +1641,7 @@ async fn run_cpu_stage_worker(
                     format!("CPU 搬运探针失败 ({consecutive_ssh_errors}/3): {e}"),
                 );
                 if consecutive_ssh_errors >= 3 {
-                    stage_ok = false;
-                    stage_msg = format!("CPU 实例 SSH 连续 3 次失联，搬运中断: {e}");
-                    break;
+                    break (false, format!("CPU 实例 SSH 连续 3 次失联，搬运中断: {e}"));
                 }
             }
         }
@@ -1662,7 +1657,7 @@ async fn run_cpu_stage_worker(
         if tick.is_multiple_of(12) {
             let _ = colab_api::send_keep_alive(&client, &access_token, &runtime.endpoint).await;
         }
-    }
+    };
 
     // Always tear down SSH and release the CPU VM immediately after staging finishes
     {
@@ -2449,7 +2444,12 @@ async fn teardown_local_session(app: &AppHandle, state: &Arc<AppState>) {
             if matches!(flush, Ok(Ok((ref out, _))) if out.contains("SYNC_FLUSH_OK")) {
                 state.logger.info(
                     "云盘",
-                    "关机前已将 ComfyUI 作品与工作流同步至 Google Drive",
+                    "关机前已将 ComfyUI 作品与工作流同步至 Google Drive，并已擦除远端临时凭证",
+                );
+            } else if matches!(flush, Ok(Ok((ref out, _))) if out.contains("SYNC_FLUSH_FAILED")) {
+                state.logger.warn(
+                    "云盘",
+                    "关机前强制同步作品未完全成功（远端临时凭证已擦除），请在网盘核对最新作品",
                 );
             }
         }
