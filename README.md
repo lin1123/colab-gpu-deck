@@ -1,48 +1,213 @@
-# Colab GPU Deck (Windows · 纯 Rust + Tauri v2)
+# Colab GPU Deck
 
-轻量级 Windows 桌面控制台，将 Google Colab 云端大卡（G4 96GB / A100 80GB / H100 80GB / L4 24GB）包装为本地永久固定 OpenAI / Codex 兼容网关（`http://127.0.0.1:18400/v1`）与 ComfyUI 算力底座。
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows)](https://github.com)
+[![Tech](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%20v2-orange?logo=rust)](https://v2.tauri.app/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-- **零运行时依赖**：纯 Rust + Tauri v2（复用 Windows 10/11 内置 Edge WebView2），无需 WSL2、无需 Python、无需 `ssh.exe`。
-- **完整功能**：
-  1. **控制台**：在线状态、`原生 SSH` 隧道、LLM / 图片 / 视频三模式切换、后台 GCS 上传进度、`一键关机（停止扣点）` 与 `热重启`、实时 GPU/RAM/Disk 遥测、6 格关键指标、能力徽标、`http://127.0.0.1:18400/v1` 永久固定连接与 `一键测速`、Windows 一键打开 `Codex 终端` / `同步 WorkBuddy` / `查点数余额`。
-  2. **模型库**：直连 Hugging Face Hub API，支持 GGUF / ComfyUI 图片 / ComfyUI 视频检索、`只看无审查` 过滤、热门榜单、贴 HF 链接自动解析文件并做 Colab 显卡显存体检。
-  3. **配置**：写代码/视频大卡（自动剔除 24GB L4 与 40GB A100 盲盒）与画图 L4 严格分卡；自动按显存选最高清量化、最高 512K 上下文、看图能力（`mmproj`）；GCS HMAC 秒装缓存仓库；网络代理（支持系统代理 / HTTP / SOCKS5）。
-  4. **账号**：Google 多账号保险箱（存储于 Windows 凭据管理器），聚合全家点数余额、实时费率、在线台数，支持跨账号一键停机。
-  5. **日志**：实时按模块分类输出抢卡、SSH 隧道、GCS 缓存与本地代理日志。
+轻量级 Windows 桌面控制台，将 Google Colab 云端算力卡（**G4 96GB / A100 80GB / H100 80GB / L4 24GB**）封装为本地永久固定的 **OpenAI / Codex 兼容推理网关**（`http://127.0.0.1:18400/v1`）与 **ComfyUI 图像/视频生成底座**（`http://127.0.0.1:18488`）。
+
+- **零运行时依赖**：纯 Rust 后端 + Tauri v2 前端（复用 Windows 10/11 内置 Edge WebView2），无需 WSL2、无需本地 Python、无需外部 `ssh.exe`。
+- **开箱即用的云端编译**：内置 GitHub Actions 流水线，无需本地安装 Rust/MSVC，推送代码即可自动产出 NSIS 安装包、MSI 安装包与绿色免安装便携版。
 
 ---
 
-## 快速上传 GitHub 并自动编译 Windows `.exe`
+## 核心特性
 
-本仓库已内置完整的 GitHub Actions 流水线（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`），无需在本地配置 Rust/MSVC 环境，推送到 GitHub 即可由 `windows-latest` 自动编译测试并产出成品。
+### 1. 控制台（Console）
+- **三模式一键切换**：支持 **大语言模型（`llama-server`）**、**图片模型（ComfyUI）**、**视频模型（ComfyUI）**。
+- **纯 Rust 原生 SSH 隧道**：通过 `tokio-tungstenite` + `russh` 直连 Colab `/colab/ssh` WebSocket 通道，支持内存级本地端口转发与保活心跳（60 秒 `keep-alive`）。
+- **实时遥测与计费监控**：每 3 秒通过 SSH 探针拉取远端 `nvidia-smi`、内存、磁盘与后台 GCS 上传进度；实时展示 GPU 算力/温度/功耗、VRAM/RAM/Disk 占用、账户余额、扣点速率、本次耗时与耗点估算。
+- **一键关机 & 保留显卡热重启**：关机时主动调用 Colab `unassign` 接口释放实例停止扣点；切换模型或参数时支持保留当前 GPU 热重启服务。
+- **永久固定连接（配一次永不改）**：本地网关固定监听 `http://127.0.0.1:18400/v1`，内置 `sk-colab-...` 本地 API Key 鉴权与一键测速，支持直接打开 **Codex 终端** 或 **同步 WorkBuddy 配置**。
 
-### 1. 在 GitHub 上新建一个空仓库
-访问 https://github.com/new 创建一个仓库（例如 `colab-gpu-deck`，不要勾选初始化 README / `.gitignore`）。
+### 2. 模型库（Models）
+- **直连 Hugging Face Hub API**：支持按类型（GGUF / ComfyUI 图片 / ComfyUI 视频）、热门标签（GLM / Qwen / DeepSeek / Llama）及「只看无审查」筛选检索，也支持直接粘贴 Hugging Face 仓库 URL 或 `owner/repo`。
+- **Colab 显卡显存自动体检**：自动解析仓库内所有 `.gguf` 量化版本及多模态视觉投影文件（`mmproj`），结合上下文长度与 KV Cache 开销估算显存占用，并给出适配 L4 24GB / A100 80GB / G4 96GB 的推荐结果。
 
-### 2. 推送代码触发自动编译
-```bash
+### 3. 策略与缓存配置（Settings）
+- **严格分卡与反盲盒机制**：写代码 / 视频任务默认只保留 80GB/96GB 旗舰大卡（`G4 → A100 → H100`），通过 `nvidia-smi` 实测显存自动拒收 24GB L4 与 40GB A100 盲盒；画图任务默认锁定高性价比 24GB L4。
+- **温和巡逻防风控**：支持自定义巡逻间隔（默认 90 秒带随机抖动），遇到 HTTP `429` / `503` 自动执行指数退避。
+- **GCS HMAC 内网秒装仓库**：原生实现 AWS S3 SigV4 签名直连 Google Cloud Storage XML API，远端通过 `s5cmd` 优先从同云内网拉取缓存权重（约 30 秒就绪），首次从 HF 下载后后台异步回传至 GCS 仓库，多账号可共享同一私有桶。
+- **网络代理与推理参数**：支持系统代理 / 手动 HTTP & SOCKS5 / 直连三种模式；支持最高 512K 独享上下文、`q8_0` KV Cache 量化、Flash Attention 及多模态看图开关。
+
+### 4. 多账号保险箱（Accounts）
+- **安全凭据托管**：所有敏感信息（Google OAuth Refresh Token、Hugging Face Token、GCS HMAC 密钥、SSH Ed25519 私钥、本地网关 API Key）均存入 **Windows 凭据管理器**（基于 `keyring`），本地配置文件不存明文密钥。
+- **全家账单聚合**：支持浏览器 OAuth2 PKCE 一键授权登录或手动导入 Refresh Token，无需切换账号即可查看全部账号点数余额、实时费率与在线台数，并支持跨账号一键关停计费机器。
+
+### 5. 模块化日志（Logs） & 系统托盘
+- 实时按模块（`抢卡` / `SSH` / `远端部署` / `GCS` / `网关` / `账号` / `联动` / `系统`）分流显示日志，支持一键复制与清空。
+- 关闭主窗口默认最小化至 Windows 系统托盘后台运行；退出时若检测到活跃会话或计费实例，会提示是否一并关机停扣点。
+
+---
+
+## 系统架构概览
+
+```mermaid
+flowchart LR
+    Client["Codex CLI / WorkBuddy / OpenAI 客户端"] -->|http://127.0.0.1:18400/v1| GW["本地 Axum 固定网关"]
+    Browser["本地浏览器"] -->|http://127.0.0.1:18488| SSH["纯 Rust 原生 SSH 隧道 (russh + WS)"]
+    UI["Tauri v2 桌面界面 (WebView2)"] <-->|IPC & Events| Core["Rust 核心调度引擎"]
+    Core --> Vault["Windows 凭据管理器 & config.json"]
+    Core --> ColabAPI["Google Colab API (抢卡 / 查余额 / 释放)"]
+    Core --> HF["Hugging Face Hub API"]
+    Core --> GCS["GCS XML API (SigV4 HMAC)"]
+    GW --> SSH
+    SSH <-->|wss://.../colab/ssh| VM["Google Colab GPU VM (llama-server / ComfyUI)"]
+    VM <-->|s5cmd 内网秒装/回传| GCS
+    VM <-->|hf_transfer| HF
+```
+
+更多技术细节请参阅 [架构与模块说明](docs/ARCHITECTURE.md)。
+
+---
+
+## 分卡策略与默认扣点参考
+
+| 任务模式 | 默认策略 | 显存验卡门槛 | 典型 GPU 扣点速率（CCU/小时） |
+| :--- | :--- | :--- | :--- |
+| 大语言模型（LLM） | `G4 → A100 → H100` | `>= 75 GB`（自动拒收 24GB L4 / 40GB A100 盲盒） | H100 `15.0` / G4 (RTX PRO 6000) `14.2` / A100 `13.1` |
+| 视频生成（Video） | `G4 → A100 → H100` | `>= 75 GB` | 同上 |
+| 图片生成（Image） | `L4`（可切换 A100/H100） | `>= 20 GB` | L4 `1.54`（T4 `1.17`） |
+
+> 实际费率以 Google Colab 实时返回数据为准，上述为默认参考值。
+
+---
+
+## 快速开始（终端用户）
+
+### 1. 获取 Windows 安装包
+前往本仓库的 **Releases**（或 **Actions** 构建产物）下载任一版本：
+- **NSIS 安装包（`.exe`）**：推荐日常桌面安装使用
+- **MSI 安装包（`.msi`）**：适合企业或静默部署
+- **绿色便携版（`ColabGPUDeck-portable-win64.zip`）**：解压即用，单文件 `ColabGPUDeck.exe`
+
+### 2. 首次使用配置步骤
+1. **配置 Google 账号**：进入「账号」页点击 **添加账号**，填入 Google Cloud 桌面应用类型的 OAuth2 `Client ID` 拉起浏览器授权（或直接导入已有 `Refresh Token`）。
+2. **可选配置**：
+   - 在「模型库」页点击 **Token** 填入 Hugging Face Read Token，解锁门控模型与高速下载。
+   - 在「配置」页点击 **换仓库** 绑定 GCS 存储桶及 HMAC 密钥，开启 30 秒内网秒装缓存。
+3. **启动算力**：回到「控制台」选择模式与模型，点击 **一键抢卡启动**，等待验卡与部署完成。
+4. **接入客户端**：
+   - 点击 **Codex 终端** 或 **同步 WorkBuddy** 一键接入；
+   - 或在任意 OpenAI 兼容工具中配置：
+     - `Base URL`: `http://127.0.0.1:18400/v1`
+     - `API Key`: 控制台显示的 `sk-colab-...`
+     - `Model ID`: 控制台显示的当前模型 ID（支持 `/v1/chat/completions` 与 Codex `/v1/responses`）
+
+详细图文配置指引与常见问题排查，请参阅 [使用与配置指南](docs/SETUP_GUIDE.md)。
+
+---
+
+## 推送到 GitHub 自动编译与发布
+
+本仓库已内置完整的 GitHub Actions 流水线（[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 与 [`.github/workflows/release.yml`](.github/workflows/release.yml)），无需在本地配置 Rust/MSVC 环境，推送至 GitHub 即可由 `windows-latest` 自动完成检查、测试与打包。
+
+### 1. 推送主分支触发 CI 构建
+```powershell
 git branch -M main
-git remote add origin https://github.com/<你的用户名>/colab-gpu-deck.git
+git remote set-url origin https://github.com/<你的用户名>/colab-gpu-deck.git
 git push -u origin main
 ```
-推送完成后，进入 GitHub 仓库的 **Actions** 页面，等待约 4–6 分钟即可在 `ColabGPUDeck-Windows-Build` 中下载：
-- `ColabGPUDeck-portable-win64.zip`（免安装绿色单文件 `.exe`）
-- NSIS `.exe` 安装包
-- `.msi` 安装包
+推送完成后，在 GitHub 仓库的 **Actions → Windows CI & Portable Build** 页面等待约 4–6 分钟，即可下载 `ColabGPUDeck-Windows-Build` 产物（包含便携版 `.zip`、NSIS `.exe` 与 `.msi`）。
 
-### 3. 自动发布正式 GitHub Release
-```bash
+### 2. 打 Tag 自动发布正式 Release
+```powershell
 git tag v0.1.0
 git push origin v0.1.0
 ```
-会自动在仓库的 **Releases** 页面生成正式版本并附带全部 Windows 安装包与便携版压缩包。
+触发 `Release Windows Build` 后，系统会自动在仓库 **Releases** 页面创建正式版本并附带全部 Windows 安装包与便携版压缩包。
 
 ---
 
-## Windows 本机自行编译（可选）
+## 本机开发环境构建（可选）
 
-确保已安装 [Rust (MSVC)](https://rustup.rs/) 与 Visual Studio Build Tools（C++ 桌面开发）：
+### 环境要求
+- Windows 10 / 11 (x64)（系统内置 Edge WebView2）
+- [Rust (MSVC 工具链)](https://rustup.rs/)
+- Visual Studio Build Tools（勾选「使用 C++ 的桌面开发」）
+
+### 常用命令
 ```powershell
+# 安装 Tauri v2 CLI
 cargo install tauri-cli --version "^2"
-cargo tauri build
+
+# 运行全部单元测试与静态检查
+cd src-tauri
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+
+# 本地开发运行
+cd ..
+cargo tauri dev
+
+# 构建 Windows 安装包（NSIS + MSI）
+cargo tauri build --bundles nsis,msi
 ```
+
+---
+
+## 项目目录结构
+
+```text
+colab-gpu-deck/
+├── .github/workflows/
+│   ├── ci.yml                  # Push / PR 自动检查、单元测试与 Windows 打包
+│   └── release.yml             # Tag (v*) 自动编译并发布 GitHub Release
+├── docs/
+│   ├── ARCHITECTURE.md         # 系统架构、状态机与 IPC/API 设计说明
+│   └── SETUP_GUIDE.md          # Google OAuth、GCS HMAC、HF 与客户端配置指南
+├── frontend/                   # 零构建依赖的原生 ES Module 前端
+│   ├── index.html
+│   ├── app.js                  # 全局状态、IPC 桥接、事件监听与导航
+│   ├── styles.css
+│   └── views/
+│       ├── console.js          # 控制台（状态、遥测、连接信息、联动按钮）
+│       ├── models.js           # 模型库与 Hugging Face 检索/显存体检
+│       ├── settings.js         # 分卡策略、LLM 参数、GCS 仓库与代理配置
+│       ├── accounts.js         # 多账号保险箱与全家账单
+│       └── logs.js             # 模块化实时日志面板
+├── src-tauri/
+│   ├── Cargo.toml              # Rust 依赖与 Release 优化配置
+│   ├── tauri.conf.json         # Tauri v2 窗口、CSP 与 Windows 打包配置
+│   ├── capabilities/           # Tauri 权限声明
+│   ├── icons/                  # 应用与系统托盘图标
+│   └── src/
+│       ├── main.rs             # Windows GUI 入口
+│       ├── lib.rs              # Tauri 命令、会话编排、3 秒遥测循环与托盘
+│       └── core/
+│           ├── colab_api.rs    # Google OAuth PKCE、Colab 申卡/释放/保活与反盲盒校验
+│           ├── ssh_tunnel.rs   # 纯 Rust russh over WebSocket 与本地端口转发
+│           ├── proxy_gateway.rs# 本地 Axum OpenAI / Codex 兼容代理网关
+│           ├── remote_scripts.rs# 远端 llama-server / ComfyUI 引导与探针脚本生成
+│           ├── gcs_store.rs    # GCS XML API SigV4 签名与仓库统计
+│           ├── hf_hub.rs       # Hugging Face 检索与 Colab 显存体检算法
+│           ├── integrations.rs # Windows Terminal Codex 联动与 WorkBuddy 配置同步
+│           ├── vault.rs        # 原子化 config.json 与 Windows 凭据管理器封装
+│           ├── models.rs       # 核心数据结构与默认内置模型定义
+│           └── logger.rs       # 环形缓冲区实时广播日志
+├── CHANGELOG.md                # 版本变更记录
+├── CONTRIBUTING.md             # 贡献指南
+└── LICENSE                     # MIT 开源许可证
+```
+
+---
+
+## 文档导航
+
+- [使用与配置指南](docs/SETUP_GUIDE.md) — Google OAuth Client ID、GCS HMAC、Hugging Face Token 与客户端接入教程
+- [系统架构说明](docs/ARCHITECTURE.md) — 核心模块职责、原生 SSH 隧道原理、本地网关协议适配与 Tauri IPC 接口
+- [贡献指南](CONTRIBUTING.md) — 本地开发规范、测试要求与提交流程
+- [更新日志](CHANGELOG.md) — 各版本新增与变更说明
+
+---
+
+## 免责声明
+
+- 本工具仅作为 Google Colab 个人合法算力的桌面管理辅助客户端，请遵守 Google Colab 服务条款及相关算力使用政策。
+- 云端 GPU 会持续消耗 Google Colab 计算单元（Compute Units），使用完毕后请务必通过控制台「一键关机」或「账号」页确认释放实例，以免产生额外扣点。
+- 模型库检索直连第三方 Hugging Face 社区，下载与使用开源模型权重请遵守对应模型的开源协议与当地法律法规。
+
+## 许可证
+
+本项目基于 [MIT License](./LICENSE) 开源。
